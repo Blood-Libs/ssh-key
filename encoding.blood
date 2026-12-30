@@ -1,0 +1,718 @@
+/// RFC 4251 §5 SSH binary wire encoding: zero-allocation `@derive(Copy)` `Reader`,
+/// single-buffer pre-allocable `Writer`, and canonical non-negative `Mpint`.
+///
+/// Every length-prefixed read validates `len <= max_len` AND `len <= remaining()` **before**
+/// slicing or allocating a `Vec`, preventing OOM/DoS attacks from untrusted wire prefixes.
+namespace ssh_key
+
+/// Default anti-DoS cap on any single length-prefixed read (16 MiB).
+pub const DEFAULT_MAX_LEN: u64 = 16_777_216u64
+
+/// Maximum magnitude size of an SSH `mpint` in bytes (16,384 bits, matching OpenSSH & RustCrypto).
+pub const MPINT_MAX_SIZE: u64 = 2048u64
+
+/// Maximum 32-bit unsigned integer value representable in an SSH `uint32` length prefix.
+priv const U32_MAX_U64: u64 = 0xffff_ffffu64
+
+// ---------------------------------------------------------------------------
+// Mpint — RFC 4251 §5 non-negative multiple-precision integer
+// ---------------------------------------------------------------------------
+
+/// Non-negative SSH multiple-precision integer (`mpint`, RFC 4251 §5).
+///
+/// Stores the canonical unsigned big-endian magnitude without leading zero bytes
+/// (`[]` represents zero). Wire encoding automatically emits a leading `0x00` sign
+/// byte when the most significant bit is set (`>= 0x80`).
+pub struct Mpint {
+    priv bytes: Vec<u8>,
+}
+
+/// Construct the zero `Mpint`.
+pub fn Mpint.zero() -> Mpint {
+    Mpint { bytes: Vec.new<u8>() }
+}
+
+/// Construct an `Mpint` from unsigned big-endian magnitude bytes, stripping any leading zeros.
+/// Fails `LengthOverflow` if the normalized magnitude exceeds `MPINT_MAX_SIZE` (2048 bytes).
+pub fn Mpint.from_bytes(bytes: [u8]) -> Mpint fails { SshError } {
+    let n: u64 = bytes.len()
+    let start: u64 = 0u64
+    while start < n && bytes[start] == 0u8 {
+        start += 1u64
+    }
+    let mag_len: u64 = n - start
+    if mag_len > MPINT_MAX_SIZE {
+        fail SshError.LengthOverflow { len: mag_len, max: MPINT_MAX_SIZE }
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(mag_len)
+    for i in start..n {
+        out.push(bytes[i])
+    }
+    Mpint { bytes: out }
+}
+
+/// Construct an `Mpint` from an unsigned 64-bit integer.
+pub fn Mpint.from_u64(v: u64) -> Mpint {
+    if v == 0u64 {
+        return Mpint.zero()
+    }
+    let tmp: [u8; 8] = [
+        ((v >> 56u64) & 0xffu64).to_u8(),
+        ((v >> 48u64) & 0xffu64).to_u8(),
+        ((v >> 40u64) & 0xffu64).to_u8(),
+        ((v >> 32u64) & 0xffu64).to_u8(),
+        ((v >> 24u64) & 0xffu64).to_u8(),
+        ((v >> 16u64) & 0xffu64).to_u8(),
+        ((v >> 8u64) & 0xffu64).to_u8(),
+        (v & 0xffu64).to_u8(),
+    ]
+    let start: u64 = 0u64
+    while start < 8u64 && tmp[start] == 0u8 {
+        start += 1u64
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(8u64 - start)
+    for i in start..8u64 {
+        out.push(tmp[i])
+    }
+    Mpint { bytes: out }
+}
+
+/// Borrow the canonical unsigned big-endian magnitude bytes (empty slice for zero).
+@inline
+pub fn Mpint.as_bytes(m: Mpint) -> [u8] {
+    m.bytes.view_of()
+}
+
+/// True if this integer equals zero.
+@inline
+pub fn Mpint.is_zero(m: Mpint) -> bool {
+    m.bytes.is_empty()
+}
+
+/// Exact bit length of the magnitude (`0` for zero, `1` for `1`, `8` for `0x80`, etc.).
+pub fn Mpint.bit_len(m: Mpint) -> u64 {
+    let n: u64 = m.bytes.len()
+    if n == 0u64 {
+        return 0u64
+    }
+    let lead: u8 = m.bytes[0u64]
+    let top_bits: u64 = 0u64
+    let v: u8 = lead
+    while v > 0u8 {
+        top_bits += 1u64
+        v = v >> 1u8
+    }
+    (n - 1u64) * 8u64 + top_bits
+}
+
+/// Total RFC 4251 wire-encoded byte length (including the 4-byte length prefix and optional `0x00` sign pad).
+@inline
+pub fn Mpint.encoded_len(m: Mpint) -> u64 {
+    let n: u64 = m.bytes.len()
+    if n == 0u64 {
+        return 4u64
+    }
+    let pad: u64 = if m.bytes[0u64] >= 0x80u8 { 1u64 } else { 0u64 }
+    4u64 + n + pad
+}
+
+/// Constant-time equality over two `Mpint` magnitudes.
+@inline
+pub fn Mpint.ct_eq(a: Mpint, b: Mpint) -> bool {
+    std.crypto.ct_eq(a.bytes.view_of(), b.bytes.view_of())
+}
+
+/// Format the magnitude as lowercase hex (`"0"` for zero).
+pub fn Mpint.to_hex_lower(m: Mpint) -> str {
+    if m.bytes.is_empty() {
+        return "0"
+    }
+    std.enc.hex_str_in(m.bytes.view_of(), .Lower)
+}
+
+/// Format the magnitude as uppercase hex (`"0"` for zero).
+pub fn Mpint.to_hex_upper(m: Mpint) -> str {
+    if m.bytes.is_empty() {
+        return "0"
+    }
+    std.enc.hex_str_in(m.bytes.view_of(), .Upper)
+}
+
+/// Overwrite the backing magnitude bytes using volatile zeroization and reset to zero.
+pub fn Mpint.wipe(mut m: Mpint) {
+    let n: u64 = m.bytes.len()
+    if n > 0u64 {
+        let s: [u8] = m.bytes.items.slice_mut(0u64, n)
+        std.mem.volatile_zero_slice(mut s)
+    }
+    m.bytes.clear()
+}
+
+impl std.Eq for Mpint {
+    fn eq(a: Mpint, b: Mpint) -> bool {
+        Mpint.ct_eq(a, b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reader — zero-allocation @derive(Copy) SSH wire cursor over [u8]
+// ---------------------------------------------------------------------------
+
+/// Zero-allocation `@derive(Copy)` cursor for reading RFC 4251 SSH wire values over `[u8]`.
+///
+/// Supports bounded nested sub-readers (`read_prefixed_reader`) and configurable anti-DoS
+/// maximum lengths (`max_len`).
+@derive(Copy)
+pub struct Reader {
+    priv bytes: [u8],
+    priv pos: u64,
+    priv end: u64,
+    priv max_len: u64,
+}
+
+/// Construct a `Reader` over `bytes` with `DEFAULT_MAX_LEN` (16 MiB).
+@inline
+pub fn Reader.new(bytes: [u8]) -> Reader {
+    Reader {
+        bytes: bytes,
+        pos: 0u64,
+        end: bytes.len(),
+        max_len: DEFAULT_MAX_LEN,
+    }
+}
+
+/// Construct a `Reader` over `bytes` with an explicit anti-DoS `max_len` cap.
+@inline
+pub fn Reader.with_max_len(bytes: [u8], max_len: u64) -> Reader {
+    Reader {
+        bytes: bytes,
+        pos: 0u64,
+        end: bytes.len(),
+        max_len: max_len,
+    }
+}
+
+/// Current byte offset within the underlying slice.
+@inline
+pub fn Reader.position(r: Reader) -> u64 {
+    r.pos
+}
+
+/// Number of unread bytes remaining in the active scope.
+@inline
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.end - r.pos
+}
+
+/// True if all bytes in the active scope have been consumed.
+@inline
+pub fn Reader.is_finished(r: Reader) -> bool {
+    r.pos == r.end
+}
+
+/// Borrow the unread bytes remaining in the active scope without advancing.
+@inline
+pub fn Reader.remaining_bytes(r: Reader) -> [u8] {
+    r.bytes[r.pos..r.end]
+}
+
+/// Borrow a sub-slice `[start..end]` of the underlying buffer (e.g. for certificate TBS bytes).
+@inline
+pub fn Reader.slice_range(r: Reader, start: u64, end: u64) -> [u8] fails { SshError } {
+    if start > end || end > r.bytes.len() {
+        fail SshError.UnexpectedEof
+    }
+    r.bytes[start..end]
+}
+
+/// Assert that the active scope has been completely consumed; fail `TrailingData` otherwise.
+@inline
+pub fn Reader.finish(r: Reader) fails { SshError } {
+    let rem: u64 = r.end - r.pos
+    if rem != 0u64 {
+        fail SshError.TrailingData { remaining: rem }
+    }
+}
+
+/// Read a single `byte` (RFC 4251 §5). Zero heap allocations.
+@inline
+pub fn Reader.read_u8(mut r: Reader) -> u8 fails { SshError } {
+    if r.end - r.pos < 1u64 {
+        fail SshError.UnexpectedEof
+    }
+    let b: u8 = r.bytes[r.pos]
+    r.pos += 1u64
+    b
+}
+
+/// Read an RFC 4251 §5 `boolean`: `0` is `false`, any non-zero byte is `true`. Zero heap allocations.
+@inline
+pub fn Reader.read_bool(mut r: Reader) -> bool fails { SshError } {
+    let b: u8 = r.read_u8()?
+    b != 0u8
+}
+
+/// Read a strict `boolean` accepting only `0` (`false`) or `1` (`true`). Zero heap allocations.
+@inline
+pub fn Reader.read_bool_strict(mut r: Reader) -> bool fails { SshError } {
+    let b: u8 = r.read_u8()?
+    if b == 0u8 {
+        return false
+    }
+    if b == 1u8 {
+        return true
+    }
+    fail SshError.InvalidBool { value: b }
+}
+
+/// Read a big-endian `uint32` (RFC 4251 §5). Zero heap allocations.
+@inline
+pub fn Reader.read_u32(mut r: Reader) -> u32 fails { SshError } {
+    if r.end - r.pos < 4u64 {
+        fail SshError.UnexpectedEof
+    }
+    let v: u32 = std.bytes.load_u32_be(r.bytes, r.pos)
+    r.pos += 4u64
+    v
+}
+
+/// Read a big-endian `uint64` (RFC 4251 §5). Zero heap allocations.
+@inline
+pub fn Reader.read_u64(mut r: Reader) -> u64 fails { SshError } {
+    if r.end - r.pos < 8u64 {
+        fail SshError.UnexpectedEof
+    }
+    let v: u64 = std.bytes.load_u64_be(r.bytes, r.pos)
+    r.pos += 8u64
+    v
+}
+
+/// Borrow the next `len` raw bytes (`byte[n]`) after verifying `len <= max_len` and `len <= remaining()`.
+/// Zero heap allocations.
+@inline
+pub fn Reader.read_exact_slice(mut r: Reader, len: u64) -> [u8] fails { SshError } {
+    if len > r.max_len {
+        fail SshError.LengthOverflow { len: len, max: r.max_len }
+    }
+    if len > r.end - r.pos {
+        fail SshError.UnexpectedEof
+    }
+    let start: u64 = r.pos
+    r.pos = start + len
+    r.bytes[start..r.pos]
+}
+
+/// Read a length-prefixed SSH `string` (`uint32 len || byte[len]`) as a borrowed `[u8]` slice.
+/// Validates `len <= max_len` and `len <= remaining()` before slicing. Zero heap allocations.
+@inline
+pub fn Reader.read_bytes_slice(mut r: Reader) -> [u8] fails { SshError } {
+    let len: u64 = r.read_u32()?.to_u64()
+    r.read_exact_slice(len)?
+}
+
+/// Read a length-prefixed SSH `string` and return an isolated sub-`Reader` bounded to its payload.
+/// Advances `r` past the entire prefixed field. Zero heap allocations.
+@inline
+pub fn Reader.read_prefixed_reader(mut r: Reader) -> Reader fails { SshError } {
+    let len: u64 = r.read_u32()?.to_u64()
+    if len > r.max_len {
+        fail SshError.LengthOverflow { len: len, max: r.max_len }
+    }
+    if len > r.end - r.pos {
+        fail SshError.UnexpectedEof
+    }
+    let start: u64 = r.pos
+    let sub_end: u64 = start + len
+    r.pos = sub_end
+    Reader {
+        bytes: r.bytes,
+        pos: start,
+        end: sub_end,
+        max_len: r.max_len,
+    }
+}
+
+/// Skip a length-prefixed SSH `string` without copying or decoding, returning its payload length.
+/// Zero heap allocations.
+@inline
+pub fn Reader.drain_prefixed(mut r: Reader) -> u64 fails { SshError } {
+    let len: u64 = r.read_u32()?.to_u64()
+    if len > r.max_len {
+        fail SshError.LengthOverflow { len: len, max: r.max_len }
+    }
+    if len > r.end - r.pos {
+        fail SshError.UnexpectedEof
+    }
+    r.pos += len
+    len
+}
+
+/// Read a length-prefixed UTF-8 SSH `string` as validated UTF-8 bytes without allocating.
+@inline
+pub fn Reader.read_str_slice(mut r: Reader) -> [u8] fails { SshError } {
+    let slice: [u8] = r.read_bytes_slice()?
+    std.bytes.validate_utf8(slice) catch {
+        std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+    }
+    slice
+}
+
+/// Read a length-prefixed SSH `string` into a newly allocated `Vec<u8>`.
+/// Anti-DoS: validates `len <= max_len` and `len <= remaining()` before allocating.
+pub fn Reader.read_bytes(mut r: Reader) -> Vec<u8> fails { SshError } {
+    let slice: [u8] = r.read_bytes_slice()?
+    let n: u64 = slice.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(slice[i])
+    }
+    out
+}
+
+/// Read a length-prefixed UTF-8 SSH `string` into an owned `str`.
+/// Anti-DoS: validates `len <= max_len` and `len <= remaining()` before allocating.
+pub fn Reader.read_str(mut r: Reader) -> str fails { SshError } {
+    let slice: [u8] = r.read_bytes_slice()?
+    std.text.from_utf8_slice(slice) catch {
+        std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+    }
+}
+
+/// Read a strict RFC 4251 §5 non-negative `mpint` as a borrowed canonical magnitude slice.
+///
+/// Enforces:
+/// - Wire length `<= MPINT_MAX_SIZE + 1` and `<= max_len` and `<= remaining()`.
+/// - Rejects negative two's-complement encodings (`first_byte >= 0x80`).
+/// - Rejects unnecessary leading `0x00` bytes: `0x00` is permitted ONLY as a single sign-pad
+///   byte immediately preceding a byte with MSB set (`>= 0x80`).
+/// - Zero MUST be encoded as 0 bytes (`00 00 00 00`).
+///
+/// Returns the unsigned big-endian magnitude without sign padding (empty slice for zero).
+/// Zero heap allocations.
+pub fn Reader.read_mpint_slice(mut r: Reader) -> [u8] fails { SshError } {
+    let len: u64 = r.read_u32()?.to_u64()
+    if len > MPINT_MAX_SIZE + 1u64 {
+        fail SshError.LengthOverflow { len: len, max: MPINT_MAX_SIZE + 1u64 }
+    }
+    let raw: [u8] = r.read_exact_slice(len)?
+    if len == 0u64 {
+        return raw
+    }
+    let first: u8 = raw[0u64]
+    if first >= 0x80u8 {
+        fail SshError.InvalidMpintEncoding
+    }
+    if first == 0u8 {
+        // RFC 4251 §5: leading 0x00 is ONLY valid if followed by a byte with MSB == 1.
+        if len < 2u64 || raw[1u64] < 0x80u8 {
+            fail SshError.InvalidMpintEncoding
+        }
+        return raw[1u64..len]
+    }
+    if len > MPINT_MAX_SIZE {
+        fail SshError.LengthOverflow { len: len, max: MPINT_MAX_SIZE }
+    }
+    raw
+}
+
+/// Read a non-negative `mpint` accepting redundant leading zero bytes (OpenSSH compatibility),
+/// while still enforcing the wire length cap before stripping and rejecting negative values.
+/// Returns the canonical magnitude slice without leading zeros. Zero heap allocations.
+pub fn Reader.read_mpint_slice_lenient(mut r: Reader) -> [u8] fails { SshError } {
+    let len: u64 = r.read_u32()?.to_u64()
+    if len > MPINT_MAX_SIZE + 1u64 {
+        fail SshError.LengthOverflow { len: len, max: MPINT_MAX_SIZE + 1u64 }
+    }
+    let raw: [u8] = r.read_exact_slice(len)?
+    if len == 0u64 {
+        return raw
+    }
+    if raw[0u64] >= 0x80u8 {
+        fail SshError.InvalidMpintEncoding
+    }
+    let start: u64 = 0u64
+    while start < len && raw[start] == 0u8 {
+        start += 1u64
+    }
+    let mag_len: u64 = len - start
+    if mag_len > MPINT_MAX_SIZE {
+        fail SshError.LengthOverflow { len: mag_len, max: MPINT_MAX_SIZE }
+    }
+    raw[start..len]
+}
+
+/// Read a strict RFC 4251 §5 non-negative `mpint` into an owned `Mpint`.
+pub fn Reader.read_mpint(mut r: Reader) -> Mpint fails { SshError } {
+    let mag: [u8] = r.read_mpint_slice()?
+    let n: u64 = mag.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(mag[i])
+    }
+    Mpint { bytes: out }
+}
+
+/// Read a non-negative `mpint` leniently (stripping redundant leading zeros) into an owned `Mpint`.
+pub fn Reader.read_mpint_lenient(mut r: Reader) -> Mpint fails { SshError } {
+    let mag: [u8] = r.read_mpint_slice_lenient()?
+    let n: u64 = mag.len()
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for i in 0u64..n {
+        out.push(mag[i])
+    }
+    Mpint { bytes: out }
+}
+
+/// Validate raw bytes of an RFC 4251 §5 `name-list` (comma-separated printable US-ASCII names).
+/// Zero heap allocations.
+pub fn validate_name_list_bytes(raw: [u8]) fails { SshError } {
+    let n: u64 = raw.len()
+    if n == 0u64 {
+        return
+    }
+    let seg_len: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = raw[i]
+        if b == 44u8 {
+            // ',' delimiter: preceding name must be non-empty
+            if seg_len == 0u64 {
+                fail SshError.InvalidNameList
+            }
+            seg_len = 0u64
+        } else if b >= 0x21u8 && b <= 0x7eu8 {
+            seg_len += 1u64
+        } else {
+            fail SshError.InvalidNameList
+        }
+    }
+    if seg_len == 0u64 {
+        // Trailing comma
+        fail SshError.InvalidNameList
+    }
+}
+
+/// Read and validate an RFC 4251 §5 `name-list` as a borrowed `[u8]` slice. Zero heap allocations.
+pub fn Reader.read_name_list_slice(mut r: Reader) -> [u8] fails { SshError } {
+    let raw: [u8] = r.read_bytes_slice()?
+    validate_name_list_bytes(raw)?
+    raw
+}
+
+/// Read and validate an RFC 4251 §5 `name-list` into a `Vec<str>`.
+pub fn Reader.read_name_list(mut r: Reader) -> Vec<str> fails { SshError } {
+    let raw: [u8] = r.read_name_list_slice()?
+    let n: u64 = raw.len()
+    let out: Vec<str> = Vec.new<str>()
+    if n == 0u64 {
+        return out
+    }
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if raw[i] == 44u8 {
+            let item: str = std.text.from_utf8_slice(raw[start..i]) catch {
+                std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+            }
+            out.push(item)
+            start = i + 1u64
+        }
+    }
+    let last: str = std.text.from_utf8_slice(raw[start..n]) catch {
+        std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+    }
+    out.push(last)
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Writer — single-buffer pre-allocable RFC 4251 wire encoder
+// ---------------------------------------------------------------------------
+
+/// Single-buffer RFC 4251 SSH wire encoder backed by `std.bytes.Bytes`.
+pub struct Writer {
+    priv buf: std.bytes.Bytes,
+}
+
+/// Create an empty `Writer` (allocates lazily on first write).
+@inline
+pub fn Writer.new() -> Writer {
+    Writer { buf: std.bytes.Bytes.new() }
+}
+
+/// Create a `Writer` with `cap` pre-allocated bytes.
+@inline
+pub fn Writer.with_capacity(cap: u64) -> Writer {
+    Writer { buf: std.bytes.Bytes.with_capacity(cap) }
+}
+
+/// Current number of encoded bytes written.
+@inline
+pub fn Writer.len(w: Writer) -> u64 {
+    w.buf.len()
+}
+
+/// True if no bytes have been written.
+@inline
+pub fn Writer.is_empty(w: Writer) -> bool {
+    w.buf.is_empty()
+}
+
+/// Reserve capacity for at least `additional` more bytes.
+@inline
+pub fn Writer.reserve(mut w: Writer, additional: u64) {
+    w.buf.reserve(additional)
+}
+
+/// Clear written bytes while keeping allocated capacity for reuse.
+@inline
+pub fn Writer.clear(mut w: Writer) {
+    w.buf.clear()
+}
+
+/// Borrow the encoded wire bytes without copying.
+@inline
+pub fn Writer.as_bytes(w: Writer) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Consume the `Writer` and return its owned `Vec<u8>`.
+@inline
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+/// Write a single `byte` (RFC 4251 §5).
+@inline
+pub fn Writer.write_u8(mut w: Writer, v: u8) {
+    w.buf.push_byte(v)
+}
+
+/// Write an RFC 4251 §5 `boolean` (`0` for `false`, `1` for `true`).
+@inline
+pub fn Writer.write_bool(mut w: Writer, v: bool) {
+    w.buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+/// Write a big-endian `uint32` (RFC 4251 §5).
+@inline
+pub fn Writer.write_u32(mut w: Writer, v: u32) {
+    w.buf.push_u32_be(v)
+}
+
+/// Write a big-endian `uint64` (RFC 4251 §5).
+@inline
+pub fn Writer.write_u64(mut w: Writer, v: u64) {
+    w.buf.push_u64_be(v)
+}
+
+/// Write raw unprefixed bytes (`byte[n]`).
+@inline
+pub fn Writer.write_raw(mut w: Writer, bytes: [u8]) {
+    w.buf.push_bytes(bytes)
+}
+
+/// Write a length-prefixed SSH `string` (`uint32 len || bytes`).
+pub fn Writer.write_bytes(mut w: Writer, bytes: [u8]) fails { SshError } {
+    let n: u64 = bytes.len()
+    if n > U32_MAX_U64 {
+        fail SshError.LengthOverflow { len: n, max: U32_MAX_U64 }
+    }
+    w.buf.push_u32_be(n.to_u32())
+    w.buf.push_bytes(bytes)
+}
+
+/// Write a length-prefixed UTF-8 SSH `string`.
+pub fn Writer.write_str(mut w: Writer, s: str) fails { SshError } {
+    let bytes: [u8] = s
+    w.write_bytes(bytes)?
+}
+
+/// Write unsigned big-endian magnitude bytes as a canonical RFC 4251 §5 `mpint`.
+pub fn Writer.write_mpint_bytes(mut w: Writer, bytes: [u8]) fails { SshError } {
+    let n: u64 = bytes.len()
+    let start: u64 = 0u64
+    while start < n && bytes[start] == 0u8 {
+        start += 1u64
+    }
+    let mag_len: u64 = n - start
+    if mag_len == 0u64 {
+        w.buf.push_u32_be(0u32)
+        return
+    }
+    if mag_len > MPINT_MAX_SIZE {
+        fail SshError.LengthOverflow { len: mag_len, max: MPINT_MAX_SIZE }
+    }
+    let need_pad: bool = bytes[start] >= 0x80u8
+    let wire_len: u64 = mag_len + (if need_pad { 1u64 } else { 0u64 })
+    w.buf.push_u32_be(wire_len.to_u32())
+    if need_pad {
+        w.buf.push_byte(0u8)
+    }
+    w.buf.push_bytes(bytes[start..n])
+}
+
+/// Write an `Mpint` in canonical RFC 4251 §5 encoding.
+@inline
+pub fn Writer.write_mpint(mut w: Writer, m: Mpint) fails { SshError } {
+    w.write_mpint_bytes(m.as_bytes())?
+}
+
+/// Write an RFC 4251 §5 `name-list` (`uint32 len || comma-separated printable ASCII names`).
+pub fn Writer.write_name_list(mut w: Writer, names: [str]) fails { SshError } {
+    let count: u64 = names.len()
+    if count == 0u64 {
+        w.buf.push_u32_be(0u32)
+        return
+    }
+    let total: u64 = 0u64
+    for i in 0u64..count {
+        let nb: [u8] = names[i]
+        let nlen: u64 = nb.len()
+        if nlen == 0u64 {
+            fail SshError.InvalidNameList
+        }
+        for j in 0u64..nlen {
+            let c: u8 = nb[j]
+            if c == 44u8 || c < 0x21u8 || c > 0x7eu8 {
+                fail SshError.InvalidNameList
+            }
+        }
+        total += nlen
+        if i + 1u64 < count {
+            total += 1u64
+        }
+    }
+    if total > U32_MAX_U64 {
+        fail SshError.LengthOverflow { len: total, max: U32_MAX_U64 }
+    }
+    w.buf.push_u32_be(total.to_u32())
+    for i in 0u64..count {
+        let nb: [u8] = names[i]
+        w.buf.push_bytes(nb)
+        if i + 1u64 < count {
+            w.buf.push_byte(44u8)
+        }
+    }
+}
+
+/// Begin an in-place length-prefixed SSH `string` section without allocating a temporary buffer.
+/// Returns the byte offset of the 4-byte placeholder length field; pair with `end_prefixed`.
+@inline
+pub fn Writer.begin_prefixed(mut w: Writer) -> u64 {
+    let offset: u64 = w.buf.len()
+    w.buf.push_u32_be(0u32)
+    offset
+}
+
+/// Finalize a prefixed section opened by `begin_prefixed`, patching its big-endian `uint32` length in place.
+@inline
+pub fn Writer.end_prefixed(mut w: Writer, start_offset: u64) fails { SshError } {
+    let cur: u64 = w.buf.len()
+    if cur < start_offset + 4u64 {
+        fail SshError.LengthOverflow { len: 0u64, max: 0u64 }
+    }
+    let payload_len: u64 = cur - (start_offset + 4u64)
+    if payload_len > U32_MAX_U64 {
+        fail SshError.LengthOverflow { len: payload_len, max: U32_MAX_U64 }
+    }
+    w.buf.put_u32_be(start_offset, payload_len.to_u32())
+}

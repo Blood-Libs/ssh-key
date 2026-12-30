@@ -1,0 +1,583 @@
+/// OpenSSH public keys (`ssh-ed25519`, `ssh-rsa`, `ecdsa-sha2-nistp256/384/521`,
+/// `ssh-dss`, `sk-ssh-ed25519@openssh.com`, `sk-ecdsa-sha2-nistp256@openssh.com`,
+/// and custom `name@domain` algorithms).
+///
+/// Supports both OpenSSH single-line format (`<algorithm> <base64> [comment]`) and
+/// raw RFC 4251/4253/5656/8032/PROTOCOL.u2f binary wire encoding with strict size
+/// and SEC1 point validation.
+namespace ssh_key
+
+/// Exact byte length of an Ed25519 public key (RFC 8032 / RFC 8709).
+pub const ED25519_PUBLIC_KEY_LEN: u64 = 32u64
+
+/// Uncompressed SEC1 point tag (`0x04 || X || Y`, RFC 5656 §3.1).
+pub const SEC1_UNCOMPRESSED_TAG: u8 = 0x04u8
+
+// ---------------------------------------------------------------------------
+// Key-specific public key structs
+// ---------------------------------------------------------------------------
+
+/// Ed25519 public key (exact 32 bytes).
+@derive(Copy, Eq, Show)
+pub struct Ed25519PublicKey {
+    pub bytes: [u8; 32],
+}
+
+/// Construct an `Ed25519PublicKey` from a 32-byte array.
+@inline
+pub fn Ed25519PublicKey.new(bytes: [u8; 32]) -> Ed25519PublicKey {
+    Ed25519PublicKey { bytes: bytes }
+}
+
+/// Construct an `Ed25519PublicKey` from a slice, validating exact length 32.
+pub fn Ed25519PublicKey.from_slice(slice: [u8]) -> Ed25519PublicKey fails { SshError } {
+    if slice.len() != ED25519_PUBLIC_KEY_LEN {
+        fail SshError.InvalidKeyLength { expected: ED25519_PUBLIC_KEY_LEN, found: slice.len() }
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        out[i] = slice[i]
+    }
+    Ed25519PublicKey { bytes: out }
+}
+
+/// Decode an Ed25519 public key (wire `string` of exact length 32).
+pub fn Ed25519PublicKey.decode(mut r: Reader) -> Ed25519PublicKey fails { SshError } {
+    let slice: [u8] = r.read_bytes_slice()?
+    Ed25519PublicKey.from_slice(slice)?
+}
+
+/// Encode an Ed25519 public key (without leading algorithm identifier).
+pub fn Ed25519PublicKey.encode(k: Ed25519PublicKey, mut w: Writer) fails { SshError } {
+    w.write_bytes(k.bytes)?
+}
+
+/// RSA public key (`e`, `n` per RFC 4253 §6.6).
+@derive(Eq)
+pub struct RsaPublicKey {
+    /// RSA public exponent `e` (non-zero).
+    pub e: Mpint,
+    /// RSA modulus `n` (non-zero).
+    pub n: Mpint,
+}
+
+/// Construct a validated `RsaPublicKey`, rejecting zero `e` or `n`.
+pub fn RsaPublicKey.new(move e: Mpint, move n: Mpint) -> RsaPublicKey fails { SshError } {
+    if e.is_zero() || n.is_zero() {
+        fail SshError.InvalidKeyComponent
+    }
+    RsaPublicKey { e: e, n: n }
+}
+
+/// RSA modulus size in bits (byte-aligned `n.as_bytes().len() * 8`, e.g. 2048, 3072, 4096).
+@inline
+pub fn RsaPublicKey.key_bits(k: RsaPublicKey) -> u64 {
+    k.n.as_bytes().len() * 8u64
+}
+
+/// Exact bit length of the RSA modulus `n`.
+@inline
+pub fn RsaPublicKey.exact_bits(k: RsaPublicKey) -> u64 {
+    k.n.bit_len()
+}
+
+/// Decode an RSA public key (`mpint e || mpint n`) with strict RFC 4251 `mpint` validation.
+pub fn RsaPublicKey.decode(mut r: Reader) -> RsaPublicKey fails { SshError } {
+    let e: Mpint = r.read_mpint()?
+    let n: Mpint = r.read_mpint()?
+    RsaPublicKey.new(move e, move n)?
+}
+
+/// Decode an RSA public key accepting lenient leading zeros in `mpint` (for legacy TBS blobs).
+pub fn RsaPublicKey.decode_lenient(mut r: Reader) -> RsaPublicKey fails { SshError } {
+    let e: Mpint = r.read_mpint_lenient()?
+    let n: Mpint = r.read_mpint_lenient()?
+    RsaPublicKey.new(move e, move n)?
+}
+
+/// Encode an RSA public key (`mpint e || mpint n`, without leading algorithm identifier).
+pub fn RsaPublicKey.encode(k: RsaPublicKey, mut w: Writer) fails { SshError } {
+    w.write_mpint(k.e)?
+    w.write_mpint(k.n)?
+}
+
+/// DSA public key (`p`, `q`, `g`, `y` per RFC 4253 §6.6 / FIPS 186-4).
+@derive(Eq)
+pub struct DsaPublicKey {
+    /// Prime modulus `p`.
+    pub p: Mpint,
+    /// Prime divisor `q` of `p - 1`.
+    pub q: Mpint,
+    /// Subgroup generator `g`.
+    pub g: Mpint,
+    /// Public key value `y = g^x mod p`.
+    pub y: Mpint,
+}
+
+/// Construct a validated `DsaPublicKey`, rejecting any zero component.
+pub fn DsaPublicKey.new(move p: Mpint, move q: Mpint, move g: Mpint, move y: Mpint) -> DsaPublicKey fails { SshError } {
+    if p.is_zero() || q.is_zero() || g.is_zero() || y.is_zero() {
+        fail SshError.InvalidKeyComponent
+    }
+    DsaPublicKey { p: p, q: q, g: g, y: y }
+}
+
+/// Decode a DSA public key (`mpint p || mpint q || mpint g || mpint y`).
+pub fn DsaPublicKey.decode(mut r: Reader) -> DsaPublicKey fails { SshError } {
+    let p: Mpint = r.read_mpint()?
+    let q: Mpint = r.read_mpint()?
+    let g: Mpint = r.read_mpint()?
+    let y: Mpint = r.read_mpint()?
+    DsaPublicKey.new(move p, move q, move g, move y)?
+}
+
+/// Decode a DSA public key leniently (for legacy TBS blobs).
+pub fn DsaPublicKey.decode_lenient(mut r: Reader) -> DsaPublicKey fails { SshError } {
+    let p: Mpint = r.read_mpint_lenient()?
+    let q: Mpint = r.read_mpint_lenient()?
+    let g: Mpint = r.read_mpint_lenient()?
+    let y: Mpint = r.read_mpint_lenient()?
+    DsaPublicKey.new(move p, move q, move g, move y)?
+}
+
+/// Encode a DSA public key (without leading algorithm identifier).
+pub fn DsaPublicKey.encode(k: DsaPublicKey, mut w: Writer) fails { SshError } {
+    w.write_mpint(k.p)?
+    w.write_mpint(k.q)?
+    w.write_mpint(k.g)?
+    w.write_mpint(k.y)?
+}
+
+/// Validate an uncompressed SEC1 ECDSA point (`0x04 || X || Y`) for `curve`:
+/// - `NistP256`: exact 65 bytes (`0x04` + 32B X + 32B Y)
+/// - `NistP384`: exact 97 bytes (`0x04` + 48B X + 48B Y)
+/// - `NistP521`: exact 133 bytes (`0x04` + 66B X + 66B Y)
+pub fn validate_ecdsa_uncompressed_sec1(curve: EcdsaCurve, point: [u8]) fails { SshError } {
+    let expected: u64 = curve.uncompressed_point_len()
+    if point.len() != expected {
+        fail SshError.InvalidKeyLength { expected: expected, found: point.len() }
+    }
+    if point[0u64] != SEC1_UNCOMPRESSED_TAG {
+        fail SshError.InvalidSec1Point
+    }
+    // For P-521, top 7 bits of X[0] and Y[0] must be 0 (521-bit prime < 2^521, so MSB <= 0x01)
+    if curve is .NistP521 {
+        if point[1u64] > 0x01u8 || point[67u64] > 0x01u8 {
+            fail SshError.InvalidSec1Point
+        }
+    }
+}
+
+/// ECDSA public key storing the NIST curve and validated uncompressed SEC1 point (`0x04 || X || Y`).
+@derive(Eq)
+pub struct EcdsaPublicKey {
+    /// Elliptic curve (`NistP256`, `NistP384`, or `NistP521`).
+    pub curve: EcdsaCurve,
+    /// Uncompressed SEC1 point bytes (`65`, `97`, or `133` bytes starting with `0x04`).
+    pub point: Vec<u8>,
+}
+
+/// Construct a validated `EcdsaPublicKey` from `curve` and uncompressed SEC1 `point` bytes.
+pub fn EcdsaPublicKey.from_sec1_bytes(curve: EcdsaCurve, point: [u8]) -> EcdsaPublicKey fails { SshError } {
+    validate_ecdsa_uncompressed_sec1(curve, point)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(point.len())
+    for i in 0u64..point.len() {
+        out.push(point[i])
+    }
+    EcdsaPublicKey { curve: curve, point: out }
+}
+
+/// Borrow the uncompressed SEC1 point bytes (`0x04 || X || Y`).
+@inline
+pub fn EcdsaPublicKey.as_sec1_bytes(k: EcdsaPublicKey) -> [u8] {
+    k.point.view_of()
+}
+
+/// Borrow the affine X coordinate bytes (32, 48, or 66 bytes).
+@inline
+pub fn EcdsaPublicKey.x_bytes(k: EcdsaPublicKey) -> [u8] {
+    let f: u64 = k.curve.field_size()
+    k.point.view_of()[1u64..(1u64 + f)]
+}
+
+/// Borrow the affine Y coordinate bytes (32, 48, or 66 bytes).
+@inline
+pub fn EcdsaPublicKey.y_bytes(k: EcdsaPublicKey) -> [u8] {
+    let f: u64 = k.curve.field_size()
+    k.point.view_of()[(1u64 + f)..(1u64 + f + f)]
+}
+
+/// Decode an ECDSA public key (`string curve_id || string sec1_point`) verifying `curve_id == expected_curve`.
+pub fn EcdsaPublicKey.decode(expected_curve: EcdsaCurve, mut r: Reader) -> EcdsaPublicKey fails { SshError } {
+    let curve_str: str = r.read_str()?
+    let curve: EcdsaCurve = EcdsaCurve.parse(curve_str)?
+    if curve != expected_curve {
+        fail SshError.AlgorithmMismatch
+    }
+    let pt: [u8] = r.read_bytes_slice()?
+    EcdsaPublicKey.from_sec1_bytes(curve, pt)?
+}
+
+/// Encode an ECDSA public key (`string curve_id || string sec1_point`, without outer algorithm).
+pub fn EcdsaPublicKey.encode(k: EcdsaPublicKey, mut w: Writer) fails { SshError } {
+    w.write_str(k.curve.as_str())?
+    w.write_bytes(k.point.view_of())?
+}
+
+/// FIDO/U2F Security Key Ed25519 public key (`sk-ssh-ed25519@openssh.com`, `PROTOCOL.u2f`).
+@derive(Eq)
+pub struct SkEd25519PublicKey {
+    /// Underlying 32-byte Ed25519 public key.
+    pub public_key: Ed25519PublicKey,
+    /// FIDO/U2F relying-party application string (typically `"ssh:"`).
+    pub application: str,
+}
+
+/// Construct an `SkEd25519PublicKey`.
+pub fn SkEd25519PublicKey.new(public_key: Ed25519PublicKey, application: str) -> SkEd25519PublicKey {
+    SkEd25519PublicKey { public_key: public_key, application: application.clone() }
+}
+
+/// Decode an `SkEd25519PublicKey` (`string pub32 || string application`).
+pub fn SkEd25519PublicKey.decode(mut r: Reader) -> SkEd25519PublicKey fails { SshError } {
+    let pk: Ed25519PublicKey = Ed25519PublicKey.decode(mut r)?
+    let app: str = r.read_str()?
+    SkEd25519PublicKey { public_key: pk, application: app }
+}
+
+/// Encode an `SkEd25519PublicKey` (without outer algorithm).
+pub fn SkEd25519PublicKey.encode(k: SkEd25519PublicKey, mut w: Writer) fails { SshError } {
+    k.public_key.encode(mut w)?
+    w.write_str(k.application)?
+}
+
+/// FIDO/U2F Security Key ECDSA NIST P-256 public key (`sk-ecdsa-sha2-nistp256@openssh.com`, `PROTOCOL.u2f`).
+@derive(Eq)
+pub struct SkEcdsaSha2NistP256PublicKey {
+    /// Uncompressed 65-byte SEC1 NIST P-256 point (`0x04 || X || Y`).
+    pub ec_point: Vec<u8>,
+    /// FIDO/U2F relying-party application string (typically `"ssh:"`).
+    pub application: str,
+}
+
+/// Construct a validated `SkEcdsaSha2NistP256PublicKey`.
+pub fn SkEcdsaSha2NistP256PublicKey.new(ec_point: [u8], application: str) -> SkEcdsaSha2NistP256PublicKey fails { SshError } {
+    validate_ecdsa_uncompressed_sec1(.NistP256, ec_point)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(65u64)
+    for i in 0u64..65u64 {
+        out.push(ec_point[i])
+    }
+    SkEcdsaSha2NistP256PublicKey { ec_point: out, application: application.clone() }
+}
+
+/// Decode an `SkEcdsaSha2NistP256PublicKey` (`string "nistp256" || string point65 || string app`).
+pub fn SkEcdsaSha2NistP256PublicKey.decode(mut r: Reader) -> SkEcdsaSha2NistP256PublicKey fails { SshError } {
+    let curve_str: str = r.read_str()?
+    let curve: EcdsaCurve = EcdsaCurve.parse(curve_str)?
+    if !(curve is .NistP256) {
+        fail SshError.AlgorithmMismatch
+    }
+    let pt: Vec<u8> = r.read_bytes()?
+    validate_ecdsa_uncompressed_sec1(.NistP256, pt.view_of())?
+    let app: str = r.read_str()?
+    SkEcdsaSha2NistP256PublicKey { ec_point: pt, application: app }
+}
+
+/// Encode an `SkEcdsaSha2NistP256PublicKey` (without outer algorithm).
+pub fn SkEcdsaSha2NistP256PublicKey.encode(k: SkEcdsaSha2NistP256PublicKey, mut w: Writer) fails { SshError } {
+    w.write_str("nistp256")?
+    w.write_bytes(k.ec_point.view_of())?
+    w.write_str(k.application)?
+}
+
+/// Opaque public key for custom RFC 4251 §6 `name@domain` algorithms.
+@derive(Eq)
+pub struct OpaquePublicKey {
+    /// Custom algorithm identifier (`name@domain`).
+    pub algorithm: str,
+    /// Raw opaque key payload (stored as a single SSH string).
+    pub bytes: Vec<u8>,
+}
+
+// ---------------------------------------------------------------------------
+// KeyData — tagged union of SSH public key payloads
+// ---------------------------------------------------------------------------
+
+/// Decoded SSH public key payload (all standard algorithms + custom vendor algorithms).
+@derive(Eq)
+pub enum KeyData {
+    /// Ed25519 (`ssh-ed25519`).
+    Ed25519(Ed25519PublicKey),
+    /// RSA (`ssh-rsa`).
+    Rsa(RsaPublicKey),
+    /// ECDSA (`ecdsa-sha2-nistp256/384/521`).
+    Ecdsa(EcdsaPublicKey),
+    /// DSA (`ssh-dss`).
+    Dsa(DsaPublicKey),
+    /// FIDO/U2F Ed25519 (`sk-ssh-ed25519@openssh.com`).
+    SkEd25519(SkEd25519PublicKey),
+    /// FIDO/U2F ECDSA P-256 (`sk-ecdsa-sha2-nistp256@openssh.com`).
+    SkEcdsaSha2NistP256(SkEcdsaSha2NistP256PublicKey),
+    /// Custom vendor algorithm (`name@domain`).
+    Other(OpaquePublicKey),
+}
+
+/// Return the canonical `Algorithm` for `kd`.
+pub fn KeyData.algorithm(kd: KeyData) -> Algorithm {
+    match kd {
+        .Ed25519(_) => .Ed25519,
+        .Rsa(_) => .Rsa { hash: .None },
+        .Ecdsa(k) => .Ecdsa(k.curve),
+        .Dsa(_) => .Dsa,
+        .SkEd25519(_) => .SkEd25519,
+        .SkEcdsaSha2NistP256(_) => .SkEcdsaSha2NistP256,
+        .Other(k) => .Other(k.algorithm.clone()),
+    }
+}
+
+/// Decode `KeyData` payload after the algorithm string has already been parsed.
+/// If `lenient_mpint` is true, redundant leading zeros in RSA/DSA mpints are normalized.
+pub fn KeyData.decode_as_mode(alg: Algorithm, mut r: Reader, lenient_mpint: bool) -> KeyData fails { SshError } {
+    match alg {
+        .Ed25519 => .Ed25519(Ed25519PublicKey.decode(mut r)?),
+        .Rsa { .. } => {
+            if lenient_mpint {
+                .Rsa(RsaPublicKey.decode_lenient(mut r)?)
+            } else {
+                .Rsa(RsaPublicKey.decode(mut r)?)
+            }
+        }
+        .Ecdsa(curve) => .Ecdsa(EcdsaPublicKey.decode(curve, mut r)?),
+        .Dsa => {
+            if lenient_mpint {
+                .Dsa(DsaPublicKey.decode_lenient(mut r)?)
+            } else {
+                .Dsa(DsaPublicKey.decode(mut r)?)
+            }
+        }
+        .SkEd25519 => .SkEd25519(SkEd25519PublicKey.decode(mut r)?),
+        .SkEcdsaSha2NistP256 => .SkEcdsaSha2NistP256(SkEcdsaSha2NistP256PublicKey.decode(mut r)?),
+        .Other(name) => {
+            let payload: Vec<u8> = r.read_bytes()?
+            .Other(OpaquePublicKey { algorithm: name.clone(), bytes: payload })
+        }
+    }
+}
+
+/// Decode `KeyData` payload after the algorithm string has been parsed (strict RFC 4251 mpints).
+pub fn KeyData.decode_as(alg: Algorithm, mut r: Reader) -> KeyData fails { SshError } {
+    KeyData.decode_as_mode(alg, mut r, false)?
+}
+
+/// Decode a complete SSH wire `KeyData` (`string algorithm || key_fields`).
+pub fn KeyData.decode(mut r: Reader) -> KeyData fails { SshError } {
+    let alg_str: str = r.read_str()?
+    let alg: Algorithm = Algorithm.parse(alg_str)?
+    KeyData.decode_as(alg, mut r)?
+}
+
+/// Encode only the key fields of `kd` (without the leading algorithm string; used by certificates).
+pub fn KeyData.encode_fields(kd: KeyData, mut w: Writer) fails { SshError } {
+    match kd {
+        .Ed25519(k) => k.encode(mut w)?,
+        .Rsa(k) => k.encode(mut w)?,
+        .Ecdsa(k) => k.encode(mut w)?,
+        .Dsa(k) => k.encode(mut w)?,
+        .SkEd25519(k) => k.encode(mut w)?,
+        .SkEcdsaSha2NistP256(k) => k.encode(mut w)?,
+        .Other(k) => w.write_bytes(k.bytes.view_of())?,
+    }
+}
+
+/// Encode `kd` in complete SSH wire format (`string algorithm || key_fields`).
+pub fn KeyData.encode(kd: KeyData, mut w: Writer) fails { SshError } {
+    w.write_str(kd.algorithm().as_str())?
+    kd.encode_fields(mut w)?
+}
+
+/// Serialize `kd` to its raw SSH wire byte vector.
+pub fn KeyData.to_bytes(kd: KeyData) -> Vec<u8> fails { SshError } {
+    let w: Writer = Writer.with_capacity(128u64)
+    kd.encode(mut w)?
+    w.into_vec()
+}
+
+/// Compute the SHA-256 fingerprint of `kd`.
+pub fn KeyData.fingerprint_sha256(kd: KeyData) -> Fingerprint fails { SshError } {
+    let wire: Vec<u8> = kd.to_bytes()?
+    Fingerprint.from_wire_sha256(wire.view_of())
+}
+
+/// Compute the legacy MD5 fingerprint of `kd`.
+pub fn KeyData.fingerprint_md5(kd: KeyData) -> Fingerprint fails { SshError } {
+    let wire: Vec<u8> = kd.to_bytes()?
+    Fingerprint.from_wire_md5(wire.view_of())
+}
+
+/// Compute the SHA-512 fingerprint of `kd`.
+pub fn KeyData.fingerprint_sha512(kd: KeyData) -> Fingerprint fails { SshError } {
+    let wire: Vec<u8> = kd.to_bytes()?
+    Fingerprint.from_wire_sha512(wire.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// OpenSSH single-line text framing helper (`<algorithm> <base64> [comment]`)
+// ---------------------------------------------------------------------------
+
+/// Split a single-line OpenSSH key or certificate (`<algo> <base64> [comment]`).
+/// Trims trailing whitespace/CR/LF, rejects embedded newlines, and validates segment characters.
+pub fn split_openssh_line(line: str) -> (str, str, str) fails { SshError } {
+    let bytes: [u8] = line
+    let end: u64 = bytes.len()
+    // Trim trailing CR/LF/space/tab
+    while end > 0u64 {
+        let c: u8 = bytes[end - 1u64]
+        if c == 10u8 || c == 13u8 || c == 32u8 || c == 9u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if end == 0u64 {
+        fail SshError.InvalidOpenSshFormat
+    }
+    // Reject embedded CR or LF anywhere in the remaining line
+    for i in 0u64..end {
+        let c: u8 = bytes[i]
+        if c == 10u8 || c == 13u8 {
+            fail SshError.InvalidOpenSshFormat
+        }
+    }
+    // Field 1: algorithm identifier (no leading whitespace in strict OpenSSH public key format)
+    let pos: u64 = 0u64
+    let alg_start: u64 = pos
+    while pos < end && bytes[pos] != 32u8 && bytes[pos] != 9u8 {
+        pos += 1u64
+    }
+    let alg_end: u64 = pos
+    if alg_end == alg_start {
+        fail SshError.InvalidOpenSshFormat
+    }
+    // Separator whitespace
+    if pos >= end {
+        fail SshError.InvalidOpenSshFormat
+    }
+    while pos < end && (bytes[pos] == 32u8 || bytes[pos] == 9u8) {
+        pos += 1u64
+    }
+    // Field 2: Base64 payload
+    let b64_start: u64 = pos
+    while pos < end && bytes[pos] != 32u8 && bytes[pos] != 9u8 {
+        pos += 1u64
+    }
+    let b64_end: u64 = pos
+    if b64_end == b64_start {
+        fail SshError.InvalidOpenSshFormat
+    }
+    // Field 3 (optional): comment (skip separator whitespace, keep interior spaces verbatim)
+    let comment: str = ""
+    if pos < end {
+        while pos < end && (bytes[pos] == 32u8 || bytes[pos] == 9u8) {
+            pos += 1u64
+        }
+        if pos < end {
+            comment = std.text.from_utf8_slice(bytes[pos..end]) catch {
+                std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+            }
+        }
+    }
+    let alg_str: str = std.text.from_utf8_slice(bytes[alg_start..alg_end]) catch {
+        std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+    }
+    let b64_str: str = std.text.from_utf8_slice(bytes[b64_start..b64_end]) catch {
+        std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+    }
+    (alg_str, b64_str, comment)
+}
+
+// ---------------------------------------------------------------------------
+// PublicKey — OpenSSH public key with optional comment
+// ---------------------------------------------------------------------------
+
+/// An OpenSSH public key (`<algorithm> <base64> [comment]`).
+@derive(Eq)
+pub struct PublicKey {
+    /// Decoded key material.
+    pub key_data: KeyData,
+    /// Optional trailing comment (e.g. `user@example.com`, empty string if absent).
+    pub comment: str,
+}
+
+/// Create a `PublicKey` from `key_data` and `comment`.
+pub fn PublicKey.new(move key_data: KeyData, comment: str) -> PublicKey {
+    PublicKey { key_data: key_data, comment: comment.clone() }
+}
+
+/// Parse an OpenSSH single-line public key (`<algo> <base64> [comment]`).
+///
+/// Validates strict Base64, verifies the outer algorithm matches the algorithm inside
+/// the wire blob, checks exact key sizes/SEC1 tags, and rejects trailing bytes.
+pub fn PublicKey.from_openssh(line: str) -> PublicKey fails { SshError } {
+    let (outer_alg, b64_str, comment) = split_openssh_line(line)?
+    let b64_bytes: [u8] = b64_str
+    let raw: Vec<u8> = std.enc.base64_decode_vec(b64_bytes, .Standard) catch {
+        std.Malformed { at } => fail SshError.InvalidBase64 { at: at }
+    }
+    let r: Reader = Reader.new(raw.view_of())
+    let wire_alg_str: str = r.read_str()?
+    if outer_alg != wire_alg_str {
+        fail SshError.AlgorithmMismatch
+    }
+    let alg: Algorithm = Algorithm.parse(wire_alg_str)?
+    let kd: KeyData = KeyData.decode_as(alg, mut r)?
+    r.finish()?
+    PublicKey { key_data: kd, comment: comment }
+}
+
+/// Parse an SSH public key from raw binary wire bytes (comment defaults to `""`).
+pub fn PublicKey.from_bytes(bytes: [u8]) -> PublicKey fails { SshError } {
+    let r: Reader = Reader.new(bytes)
+    let kd: KeyData = KeyData.decode(mut r)?
+    r.finish()?
+    PublicKey { key_data: kd, comment: "" }
+}
+
+/// Format `key` in canonical OpenSSH single-line text format (`<algo> <base64>[ <comment>]`).
+pub fn PublicKey.to_openssh(key: PublicKey) -> str fails { SshError } {
+    let wire: Vec<u8> = key.key_data.to_bytes()?
+    let b64: str = std.enc.base64_str(wire.view_of(), .Standard)
+    let out: str = key.key_data.algorithm().as_str()
+    out.push(" ")
+    out.push(b64)
+    if !key.comment.is_empty() {
+        out.push(" ")
+        out.push(key.comment)
+    }
+    out
+}
+
+/// Serialize `key`'s `key_data` to raw SSH wire bytes (omits comment, per OpenSSH wire spec).
+pub fn PublicKey.to_bytes(key: PublicKey) -> Vec<u8> fails { SshError } {
+    key.key_data.to_bytes()?
+}
+
+/// Return the algorithm of `key`.
+@inline
+pub fn PublicKey.algorithm(key: PublicKey) -> Algorithm {
+    key.key_data.algorithm()
+}
+
+/// Compute the SHA-256 fingerprint (`SHA256:...`) of `key`.
+pub fn PublicKey.fingerprint_sha256(key: PublicKey) -> Fingerprint fails { SshError } {
+    key.key_data.fingerprint_sha256()?
+}
+
+/// Compute the legacy MD5 fingerprint (`MD5:aa:bb:...`) of `key`.
+pub fn PublicKey.fingerprint_md5(key: PublicKey) -> Fingerprint fails { SshError } {
+    key.key_data.fingerprint_md5()?
+}
+
+/// Compute the SHA-512 fingerprint (`SHA512:...`) of `key`.
+pub fn PublicKey.fingerprint_sha512(key: PublicKey) -> Fingerprint fails { SshError } {
+    key.key_data.fingerprint_sha512()?
+}

@@ -1,0 +1,8 @@
+/// Pure Blood OpenSSH keys, certificates, `authorized_keys`, `known_hosts`, fingerprints, and RFC 4251 wire encoding.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies, 100% freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ssh_key"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

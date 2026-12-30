@@ -1,0 +1,650 @@
+/// OpenSSH Certificates (`PROTOCOL.certkeys` / `draft-ietf-sshm-cert`) and SSH `Signature` blobs.
+///
+/// Supports `ssh-ed25519-cert-v01@openssh.com`, `ssh-rsa-cert-v01@openssh.com`,
+/// `rsa-sha2-256-cert-v01@openssh.com`, `rsa-sha2-512-cert-v01@openssh.com`,
+/// `ecdsa-sha2-nistp{256,384,521}-cert-v01@openssh.com`, `ssh-dss-cert-v01@openssh.com`,
+/// `sk-ssh-ed25519-cert-v01@openssh.com`, `sk-ecdsa-sha2-nistp256-cert-v01@openssh.com`,
+/// and custom `name-cert-v01@domain` certificates.
+///
+/// Preserves the exact signed TBS (to-be-signed) wire bytes verbatim so `cert.signed_data()`
+/// and roundtrip serialization remain byte-for-byte faithful for signature verification,
+/// including real RFC 8032 Ed25519 CA signature verification via `std.crypto.ed25519_verify_bytes`.
+namespace ssh_key
+
+/// Maximum number of principals allowed in an OpenSSH certificate (`SSHKEY_CERT_MAX_PRINCIPALS`).
+pub const MAX_CERT_PRINCIPALS: u64 = 256u64
+
+// ---------------------------------------------------------------------------
+// CertType — User (1) vs Host (2)
+// ---------------------------------------------------------------------------
+
+/// OpenSSH certificate role (`PROTOCOL.certkeys`).
+@derive(Copy, Eq, Show)
+pub enum CertType {
+    /// User authentication certificate (`SSH_CERT_TYPE_USER = 1`).
+    User,
+    /// Host authentication certificate (`SSH_CERT_TYPE_HOST = 2`).
+    Host,
+}
+
+/// Decode `CertType` from wire `uint32` (`1` = User, `2` = Host).
+pub fn CertType.from_u32(v: u32) -> CertType fails { SshError } {
+    if v == 1u32 { return .User }
+    if v == 2u32 { return .Host }
+    fail SshError.InvalidCertType { value: v }
+}
+
+/// Encode `CertType` as wire `uint32`.
+@inline
+pub fn CertType.to_u32(t: CertType) -> u32 {
+    match t {
+        .User => 1u32,
+        .Host => 2u32,
+    }
+}
+
+@inline pub fn CertType.is_user(t: CertType) -> bool { t is .User }
+@inline pub fn CertType.is_host(t: CertType) -> bool { t is .Host }
+
+// ---------------------------------------------------------------------------
+// Signature — SSH signature blob (`string algorithm || string data`)
+// ---------------------------------------------------------------------------
+
+/// Low-level SSH digital signature (`string algorithm || string data`).
+@derive(Eq)
+pub struct Signature {
+    /// Signature algorithm (e.g. `ssh-ed25519`, `rsa-sha2-512`, `ecdsa-sha2-nistp256`).
+    pub algorithm: Algorithm,
+    /// Algorithm-specific raw signature bytes.
+    pub data: Vec<u8>,
+}
+
+/// Validate the wire structure of an ECDSA signature (`mpint r || mpint s`, plus optional 5-byte SK trailer).
+priv fn validate_ecdsa_signature_data(data: [u8], curve: EcdsaCurve, sk_trailer: bool) fails { SshError } {
+    let r: Reader = Reader.new(data)
+    let fsize: u64 = curve.field_size()
+    let comp_r: [u8] = r.read_mpint_slice_lenient()?
+    let comp_s: [u8] = r.read_mpint_slice_lenient()?
+    if comp_r.len() == 0u64 || comp_r.len() > fsize || comp_s.len() == 0u64 || comp_s.len() > fsize {
+        fail SshError.InvalidSignature
+    }
+    if sk_trailer {
+        let _ = r.read_exact_slice(5u64)?
+    }
+    if !r.is_finished() {
+        fail SshError.InvalidSignature
+    }
+}
+
+/// Validate that `data` matches the structural requirements of `algorithm`.
+priv fn validate_signature_data(alg: Algorithm, data: [u8]) fails { SshError } {
+    match alg {
+        .Ed25519 => {
+            if data.len() != 64u64 {
+                fail SshError.InvalidSignature
+            }
+        }
+        .Dsa => {
+            if data.len() != 40u64 {
+                fail SshError.InvalidSignature
+            }
+        }
+        .SkEd25519 => {
+            // 64-byte Ed25519 sig + 1-byte flags + 4-byte counter
+            if data.len() != 69u64 {
+                fail SshError.InvalidSignature
+            }
+        }
+        .Ecdsa(curve) => {
+            validate_ecdsa_signature_data(data, curve, false)?
+        }
+        .SkEcdsaSha2NistP256 => {
+            validate_ecdsa_signature_data(data, .NistP256, true)?
+        }
+        .Rsa { .. } => {
+            if data.len() == 0u64 {
+                fail SshError.InvalidSignature
+            }
+        }
+        .Other(_) => {
+            if data.len() == 0u64 {
+                fail SshError.InvalidSignature
+            }
+        }
+    }
+}
+
+/// Construct a validated `Signature`.
+pub fn Signature.new(move algorithm: Algorithm, data: [u8]) -> Signature fails { SshError } {
+    validate_signature_data(algorithm, data)?
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    for i in 0u64..data.len() {
+        out.push(data[i])
+    }
+    Signature { algorithm: algorithm, data: out }
+}
+
+/// Decode a `Signature` from wire bytes (`string algorithm || string data`).
+pub fn Signature.decode(mut r: Reader) -> Signature fails { SshError } {
+    let alg_str: str = r.read_str()?
+    let alg: Algorithm = Algorithm.parse(alg_str)?
+    let raw: [u8] = r.read_bytes_slice()?
+    Signature.new(move alg, raw)?
+}
+
+/// Encode a `Signature` into wire bytes (`string algorithm || string data`).
+pub fn Signature.encode(sig: Signature, mut w: Writer) fails { SshError } {
+    w.write_str(sig.algorithm.as_str())?
+    w.write_bytes(sig.data.view_of())?
+}
+
+/// Decode a standalone `Signature` ensuring all bytes are consumed.
+pub fn Signature.from_bytes(bytes: [u8]) -> Signature fails { SshError } {
+    let r: Reader = Reader.new(bytes)
+    let sig: Signature = Signature.decode(mut r)?
+    r.finish()?
+    sig
+}
+
+/// Serialize a `Signature` to wire bytes.
+pub fn Signature.to_bytes(sig: Signature) -> Vec<u8> fails { SshError } {
+    let w: Writer = Writer.with_capacity(sig.data.len() + 32u64)
+    sig.encode(mut w)?
+    w.into_vec()
+}
+
+// ---------------------------------------------------------------------------
+// Certificate options helpers (strictly increasing lexicographical order)
+// ---------------------------------------------------------------------------
+
+/// Compare two UTF-8 strings lexicographically by raw byte order (as specified by `PROTOCOL.certkeys`).
+priv fn str_lex_cmp(a: str, b: str) -> i32 {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    let alen: u64 = ab.len()
+    let blen: u64 = bb.len()
+    let lim: u64 = if alen < blen { alen } else { blen }
+    for i in 0u64..lim {
+        if ab[i] < bb[i] { return -1i32 }
+        if ab[i] > bb[i] { return 1i32 }
+    }
+    if alen < blen { return -1i32 }
+    if alen > blen { return 1i32 }
+    0i32
+}
+
+/// Decode a certificate `critical_options` or `extensions` section from a bounded sub-`Reader`.
+///
+/// Enforces strictly increasing lexicographical name order (rejects duplicates and out-of-order names).
+/// For each `(name, data)`:
+/// - If `data` is empty (flag option such as `permit-pty`), value is `""`.
+/// - If `data` is a single nested UTF-8 SSH string (e.g. `force-command`, `source-address`),
+///   value is the decoded nested string.
+/// - Otherwise (opaque binary extension payload), value is the lowercase hex representation.
+priv fn decode_cert_options(mut sub: Reader) -> Vec<(str, str)> fails { SshError } {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    let has_prev: bool = false
+    let prev_name: str = ""
+    while !sub.is_finished() {
+        let name: str = sub.read_str()?
+        if has_prev && str_lex_cmp(prev_name, name) >= 0i32 {
+            fail SshError.InvalidCertField
+        }
+        let payload: [u8] = sub.read_bytes_slice()?
+        let val: str = if payload.len() == 0u64 {
+            ""
+        } else {
+            // Try decoding as a single nested UTF-8 SSH string (standard for force-command, source-address, etc.)
+            let inner_r: Reader = Reader.new(payload)
+            let nested: Result<str, SshError> = try {
+                let s: str = inner_r.read_str()?
+                inner_r.finish()?
+                s
+            }
+            match nested {
+                .Ok(s) => s,
+                .Err(_) => std.enc.hex_str_in(payload, .Lower),
+            }
+        }
+        prev_name = name.clone()
+        has_prev = true
+        out.push((name, val))
+    }
+    out
+}
+
+/// Encode a `Vec<(str, str)>` certificate options section (`critical_options` or `extensions`),
+/// enforcing strictly increasing lexicographical order of names.
+/// Empty value `""` encodes as a zero-length flag; non-empty value encodes as a nested SSH string.
+priv fn encode_cert_options(opts: [(str, str)], mut w: Writer) fails { SshError } {
+    let mark: u64 = w.begin_prefixed()
+    let n: u64 = opts.len()
+    for i in 0u64..n {
+        let pair = opts[i]
+        if i > 0u64 {
+            let prev = opts[i - 1u64]
+            if str_lex_cmp(prev.0, pair.0) >= 0i32 {
+                fail SshError.InvalidCertField
+            }
+        }
+        w.write_str(pair.0)?
+        if pair.1.is_empty() {
+            w.write_u32(0u32)
+        } else {
+            let val_mark: u64 = w.begin_prefixed()
+            w.write_str(pair.1)?
+            w.end_prefixed(val_mark)?
+        }
+    }
+    w.end_prefixed(mark)?
+}
+
+// ---------------------------------------------------------------------------
+// Certificate — OpenSSH Certificate (`PROTOCOL.certkeys`)
+// ---------------------------------------------------------------------------
+
+/// OpenSSH Certificate (`PROTOCOL.certkeys` / `draft-ietf-sshm-cert`).
+@derive(Eq)
+pub struct Certificate {
+    /// Subject key algorithm (including any RSA SHA-2 variant selected in the cert identifier).
+    pub algorithm: Algorithm,
+    /// Random CA-provided nonce (typically 32 bytes).
+    pub nonce: Vec<u8>,
+    /// Certified subject public key.
+    pub public_key: KeyData,
+    /// Certificate serial number assigned by the CA.
+    pub serial: u64,
+    /// Role: `CertType.User` (1) or `CertType.Host` (2).
+    pub cert_type: CertType,
+    /// Free-form UTF-8 key identifier logged by `sshd`.
+    pub key_id: str,
+    /// Valid principals (usernames for user certs, hostnames for host certs; empty = wildcard).
+    pub valid_principals: Vec<str>,
+    /// Inclusive issuance timestamp (Unix seconds).
+    pub valid_after: u64,
+    /// Exclusive expiration timestamp (Unix seconds).
+    pub valid_before: u64,
+    /// Mandatory critical options in strictly increasing lexicographical order of name.
+    pub critical_options: Vec<(str, str)>,
+    /// Non-critical extensions in strictly increasing lexicographical order of name.
+    pub extensions: Vec<(str, str)>,
+    /// Reserved opaque bytes (normally empty).
+    pub reserved: Vec<u8>,
+    /// CA public key that signed this certificate (cannot itself be a certificate).
+    pub signature_key: KeyData,
+    /// CA signature over `signed_data()`.
+    pub signature: Signature,
+    /// Optional trailing OpenSSH text comment (not covered by signature).
+    pub comment: str,
+    /// Exact raw TBS (to-be-signed) wire bytes from initial cert type string through `signature_key`.
+    priv tbs_bytes: Vec<u8>,
+}
+
+/// Encode the TBS (to-be-signed) wire bytes of an OpenSSH certificate from its component fields.
+/// Validates `valid_principals.len() <= 256` and strictly increasing lexicographical order of
+/// `critical_options` and `extensions`.
+pub fn encode_certificate_tbs(
+    algorithm: Algorithm,
+    nonce: [u8],
+    public_key: KeyData,
+    serial: u64,
+    cert_type: CertType,
+    key_id: str,
+    valid_principals: [str],
+    valid_after: u64,
+    valid_before: u64,
+    critical_options: [(str, str)],
+    extensions: [(str, str)],
+    reserved: [u8],
+    signature_key: KeyData,
+) -> Vec<u8> fails { SshError } {
+    if valid_principals.len() > MAX_CERT_PRINCIPALS {
+        fail SshError.InvalidCertField
+    }
+    let w: Writer = Writer.with_capacity(512u64)
+    w.write_str(algorithm.cert_type_str())?
+    w.write_bytes(nonce)?
+    public_key.encode_fields(mut w)?
+    w.write_u64(serial)
+    w.write_u32(cert_type.to_u32())
+    w.write_str(key_id)?
+
+    // Principals: prefixed string containing sequence of prefixed UTF-8 strings
+    let prin_mark: u64 = w.begin_prefixed()
+    for i in 0u64..valid_principals.len() {
+        w.write_str(valid_principals[i])?
+    }
+    w.end_prefixed(prin_mark)?
+
+    w.write_u64(valid_after)
+    w.write_u64(valid_before)
+    encode_cert_options(critical_options, mut w)?
+    encode_cert_options(extensions, mut w)?
+    w.write_bytes(reserved)?
+
+    // Signature key: prefixed string containing complete KeyData
+    let ca_mark: u64 = w.begin_prefixed()
+    signature_key.encode(mut w)?
+    w.end_prefixed(ca_mark)?
+
+    w.into_vec()
+}
+
+/// Decode an OpenSSH `Certificate` from a wire `Reader`, preserving exact TBS bytes for verification.
+pub fn Certificate.decode(mut r: Reader) -> Certificate fails { SshError } {
+    let tbs_start: u64 = r.position()
+
+    // 1. Certificate algorithm identifier (`*-cert-v01@openssh.com` or custom `name-cert-v01@domain`)
+    let cert_type_str: str = r.read_str()?
+    let alg: Algorithm = Algorithm.parse_cert(cert_type_str)?
+
+    // 2. Nonce
+    let nonce: Vec<u8> = r.read_bytes()?
+
+    // 3. Subject public key fields (accepting lenient mpints in case a CA signed non-canonical bytes)
+    let public_key: KeyData = KeyData.decode_as_mode(alg.clone(), mut r, true)?
+
+    // 4. Serial & cert_type
+    let serial: u64 = r.read_u64()?
+    let cert_type_raw: u32 = r.read_u32()?
+    let cert_type: CertType = CertType.from_u32(cert_type_raw)?
+
+    // 5. Key ID
+    let key_id: str = r.read_str()?
+
+    // 6. Valid principals (up to MAX_CERT_PRINCIPALS = 256)
+    let prin_r: Reader = r.read_prefixed_reader()?
+    let valid_principals: Vec<str> = Vec.new<str>()
+    while !prin_r.is_finished() {
+        if valid_principals.len() >= MAX_CERT_PRINCIPALS {
+            fail SshError.InvalidCertField
+        }
+        let p: str = prin_r.read_str()?
+        valid_principals.push(p)
+    }
+
+    // 7. Validity window
+    let valid_after: u64 = r.read_u64()?
+    let valid_before: u64 = r.read_u64()?
+
+    // 8. Critical options & extensions (strictly increasing lexicographical order)
+    let crit_r: Reader = r.read_prefixed_reader()?
+    let critical_options: Vec<(str, str)> = decode_cert_options(mut crit_r)?
+
+    let ext_r: Reader = r.read_prefixed_reader()?
+    let extensions: Vec<(str, str)> = decode_cert_options(mut ext_r)?
+
+    // 9. Reserved
+    let reserved: Vec<u8> = r.read_bytes()?
+
+    // 10. CA signature key (MUST NOT itself be a certificate!)
+    let ca_r: Reader = r.read_prefixed_reader()?
+    let ca_alg_str: str = ca_r.read_str()?
+    if Algorithm.is_cert_str(ca_alg_str) {
+        fail SshError.InvalidCertField
+    }
+    let ca_alg: Algorithm = Algorithm.parse(ca_alg_str)?
+    let signature_key: KeyData = KeyData.decode_as_mode(ca_alg, mut ca_r, true)?
+    ca_r.finish()?
+
+    // Capture exact TBS slice from tbs_start..tbs_end
+    let tbs_end: u64 = r.position()
+    let tbs_slice: [u8] = r.slice_range(tbs_start, tbs_end)?
+    let tbs_bytes: Vec<u8> = Vec.with_capacity<u8>(tbs_slice.len())
+    for i in 0u64..tbs_slice.len() {
+        tbs_bytes.push(tbs_slice[i])
+    }
+
+    // 11. Signature (prefixed string containing `string sig_alg || string sig_data`)
+    let sig_r: Reader = r.read_prefixed_reader()?
+    let signature: Signature = Signature.decode(mut sig_r)?
+    sig_r.finish()?
+
+    Certificate {
+        algorithm: alg,
+        nonce: nonce,
+        public_key: public_key,
+        serial: serial,
+        cert_type: cert_type,
+        key_id: key_id,
+        valid_principals: valid_principals,
+        valid_after: valid_after,
+        valid_before: valid_before,
+        critical_options: critical_options,
+        extensions: extensions,
+        reserved: reserved,
+        signature_key: signature_key,
+        signature: signature,
+        comment: "",
+        tbs_bytes: tbs_bytes,
+    }
+}
+
+/// Parse an OpenSSH certificate from raw wire bytes.
+pub fn Certificate.from_bytes(bytes: [u8]) -> Certificate fails { SshError } {
+    let r: Reader = Reader.new(bytes)
+    let cert: Certificate = Certificate.decode(mut r)?
+    r.finish()?
+    cert
+}
+
+/// Parse an OpenSSH single-line certificate (`<cert-algo> <base64> [comment]`).
+pub fn Certificate.from_openssh(line: str) -> Certificate fails { SshError } {
+    let (outer_alg, b64_str, comment) = split_openssh_line(line)?
+    let b64_bytes: [u8] = b64_str
+    let raw: Vec<u8> = std.enc.base64_decode_vec(b64_bytes, .Standard) catch {
+        std.Malformed { at } => fail SshError.InvalidBase64 { at: at }
+    }
+    let cert: Certificate = Certificate.from_bytes(raw.view_of())?
+    if outer_alg != cert.algorithm.cert_type_str() {
+        fail SshError.AlgorithmMismatch
+    }
+    cert.comment = comment
+    cert
+}
+
+/// Borrow the exact TBS (to-be-signed) wire bytes over which the CA signature is computed.
+@inline
+pub fn Certificate.signed_data(cert: Certificate) -> [u8] {
+    cert.tbs_bytes.view_of()
+}
+
+/// Serialize `cert` to raw OpenSSH certificate wire bytes.
+pub fn Certificate.encode(cert: Certificate, mut w: Writer) fails { SshError } {
+    if !cert.tbs_bytes.is_empty() {
+        w.write_raw(cert.tbs_bytes.view_of())
+    } else {
+        let tbs: Vec<u8> = encode_certificate_tbs(
+            cert.algorithm,
+            cert.nonce.view_of(),
+            cert.public_key,
+            cert.serial,
+            cert.cert_type,
+            cert.key_id,
+            cert.valid_principals.view_of(),
+            cert.valid_after,
+            cert.valid_before,
+            cert.critical_options.view_of(),
+            cert.extensions.view_of(),
+            cert.reserved.view_of(),
+            cert.signature_key,
+        )?
+        w.write_raw(tbs.view_of())
+    }
+    let sig_mark: u64 = w.begin_prefixed()
+    cert.signature.encode(mut w)?
+    w.end_prefixed(sig_mark)?
+}
+
+/// Serialize `cert` to a raw wire `Vec<u8>`.
+pub fn Certificate.to_bytes(cert: Certificate) -> Vec<u8> fails { SshError } {
+    let w: Writer = Writer.with_capacity(cert.tbs_bytes.len() + 128u64)
+    cert.encode(mut w)?
+    w.into_vec()
+}
+
+/// Format `cert` as an OpenSSH single-line string (`<cert-algo> <base64>[ <comment>]`).
+pub fn Certificate.to_openssh(cert: Certificate) -> str fails { SshError } {
+    let wire: Vec<u8> = cert.to_bytes()?
+    let b64: str = std.enc.base64_str(wire.view_of(), .Standard)
+    let out: str = cert.algorithm.cert_type_str()
+    out.push(" ")
+    out.push(b64)
+    if !cert.comment.is_empty() {
+        out.push(" ")
+        out.push(cert.comment)
+    }
+    out
+}
+
+/// True if `unix_ts` lies within the certificate validity window:
+/// `valid_after <= unix_ts && unix_ts < valid_before` (`PROTOCOL.certkeys`).
+@inline
+pub fn Certificate.is_valid_at(cert: Certificate, unix_ts: u64) -> bool {
+    cert.valid_after <= unix_ts && unix_ts < cert.valid_before
+}
+
+/// True if `cert` authorizes principal `name` per `PROTOCOL.certkeys`:
+/// an empty `valid_principals` list is a wildcard valid for any principal of the certificate's type;
+/// otherwise `name` must match one of the listed principals exactly.
+pub fn Certificate.is_valid_principal(cert: Certificate, name: str) -> bool {
+    if cert.valid_principals.is_empty() {
+        return true
+    }
+    cert.has_explicit_principal(name)
+}
+
+/// True if `name` is explicitly listed in `cert.valid_principals` (does NOT treat empty list as wildcard).
+pub fn Certificate.has_explicit_principal(cert: Certificate, name: str) -> bool {
+    for p in cert.valid_principals {
+        if p == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Look up a critical option value by exact case-sensitive `name`.
+pub fn Certificate.get_critical_option(cert: Certificate, name: str) -> Option<str> {
+    for pair in cert.critical_options {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// Look up an extension value by exact case-sensitive `name`.
+pub fn Certificate.get_extension(cert: Certificate, name: str) -> Option<str> {
+    for pair in cert.extensions {
+        if pair.0 == name {
+            return .Some(pair.1.clone())
+        }
+    }
+    .None
+}
+
+/// True if `cert` contains an extension with exact name `name`.
+pub fn Certificate.has_extension(cert: Certificate, name: str) -> bool {
+    for pair in cert.extensions {
+        if pair.0 == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Cryptographically verify the CA signature on `cert` when signed by an Ed25519 CA key,
+/// using pure-Blood RFC 8032 `std.crypto.ed25519_verify_bytes` over `cert.signed_data()`.
+///
+/// Fails `AlgorithmMismatch` if the CA key or signature algorithm is not Ed25519, or
+/// `SignatureVerificationFailed` if the signature does not verify.
+pub fn Certificate.verify_ed25519(cert: Certificate) fails { SshError } {
+    if !(cert.signature.algorithm is .Ed25519) {
+        fail SshError.AlgorithmMismatch
+    }
+    match cert.signature_key {
+        .Ed25519(ca_pk) => {
+            let chk: std.crypto.SignatureCheck = std.crypto.ed25519_verify_bytes(
+                ca_pk.bytes,
+                cert.signed_data(),
+                cert.signature.data.view_of(),
+            )
+            if !(chk is .Valid) {
+                fail SshError.SignatureVerificationFailed
+            }
+        }
+        _ => fail SshError.AlgorithmMismatch,
+    }
+}
+
+/// Build and cryptographically sign a new OpenSSH certificate using an Ed25519 CA 32-byte seed.
+pub fn Certificate.sign_ed25519(
+    nonce: [u8],
+    move public_key: KeyData,
+    serial: u64,
+    cert_type: CertType,
+    key_id: str,
+    move valid_principals: Vec<str>,
+    valid_after: u64,
+    valid_before: u64,
+    move critical_options: Vec<(str, str)>,
+    move extensions: Vec<(str, str)>,
+    ca_seed: [u8; 32],
+    comment: str,
+) -> Certificate fails { SshError } {
+    let alg: Algorithm = public_key.algorithm()
+    let ca_pub_bytes: [u8; 32] = std.crypto.ed25519_public(ca_seed)
+    let ca_key: KeyData = .Ed25519(Ed25519PublicKey.new(ca_pub_bytes))
+    let empty_reserved: Vec<u8> = Vec.new<u8>()
+    let tbs: Vec<u8> = encode_certificate_tbs(
+        alg,
+        nonce,
+        public_key,
+        serial,
+        cert_type,
+        key_id,
+        valid_principals.view_of(),
+        valid_after,
+        valid_before,
+        critical_options.view_of(),
+        extensions.view_of(),
+        empty_reserved.view_of(),
+        ca_key,
+    )?
+    let raw_sig: [u8; 64] = std.crypto.ed25519_sign_bytes(ca_seed, tbs.view_of())
+    let sig: Signature = Signature.new(.Ed25519, raw_sig)?
+
+    let nonce_vec: Vec<u8> = Vec.with_capacity<u8>(nonce.len())
+    for i in 0u64..nonce.len() {
+        nonce_vec.push(nonce[i])
+    }
+    Certificate {
+        algorithm: alg,
+        nonce: nonce_vec,
+        public_key: public_key,
+        serial: serial,
+        cert_type: cert_type,
+        key_id: key_id.clone(),
+        valid_principals: valid_principals,
+        valid_after: valid_after,
+        valid_before: valid_before,
+        critical_options: critical_options,
+        extensions: extensions,
+        reserved: empty_reserved,
+        signature_key: ca_key,
+        signature: sig,
+        comment: comment.clone(),
+        tbs_bytes: tbs,
+    }
+}
+
+/// Compute the SHA-256 fingerprint of the subject public key embedded in `cert`.
+pub fn Certificate.subject_fingerprint_sha256(cert: Certificate) -> Fingerprint fails { SshError } {
+    cert.public_key.fingerprint_sha256()?
+}
+
+/// Compute the SHA-256 fingerprint of the signing CA public key embedded in `cert`.
+pub fn Certificate.ca_fingerprint_sha256(cert: Certificate) -> Fingerprint fails { SshError } {
+    cert.signature_key.fingerprint_sha256()?
+}

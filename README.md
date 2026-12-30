@@ -1,0 +1,148 @@
+# ssh_key
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ssh-key@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure Blood `v0.0.26` library for **OpenSSH public keys, private keys, certificates (`PROTOCOL.certkeys`), SHA-256 / MD5 / SHA-512 fingerprints, `authorized_keys`, `known_hosts` (with real HMAC-SHA1 `|1|...` host verification), and RFC 4251 binary wire encoding**, inspired by [`RustCrypto/SSH`](https://github.com/RustCrypto/SSH).
+
+- **`caps: []`, `0 unsafe`, `0` external dependencies** — built exclusively on Blood `std` (`std.bytes`, `std.enc`, `std.crypto.{sha256, md5, sha512, hmac, ed25519, ct}`). Runs natively on LLVM, in the Blood BIR VM, and on freestanding `wasm32-unknown-unknown`.
+- **Zero-allocation hot paths** — `@derive(Copy)` `Reader` over `[u8]` with bounded sub-readers and anti-DoS length guards, plus `fingerprint_sha256_bytes` / `fingerprint_md5_bytes` / `format_md5_fingerprint_into` and constant-time `Fingerprint.ct_eq`, all verified under `@budget(max_heap_allocs: 0)`.
+- **Real RFC 8032 Ed25519 & HMAC-SHA1 cryptography** — verifies and signs OpenSSH certificates with Ed25519 CAs (`Certificate.verify_ed25519`, `Certificate.sign_ed25519`), derives and validates Ed25519 keypairs (`Ed25519Keypair.from_seed`, `verify_seed`), and verifies hashed `|1|<salt>|<hash>` `known_hosts` entries via constant-time HMAC-SHA1.
+- **Strict spec enforcement** — minimal RFC 4251 §5 `mpint` validation, exact Ed25519 (32B) and uncompressed SEC1 ECDSA P-256/384/521 (65B/97B/133B) checks, strictly increasing lexicographical certificate options, `<= 256` principals, CA-cannot-be-cert rule, and OpenSSH private key `checkint` + deterministic `1, 2, ..., k` padding verification.
+
+## Installation
+
+```sh
+blood pkg add github:Blood-Libs/ssh-key@v0.1.0
+```
+
+## Quick Start
+
+### Public Keys & Fingerprints (`PublicKey`, `Fingerprint`)
+
+```blood
+let key: ssh_key.PublicKey = ssh_key.PublicKey.from_openssh(
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti user@example.com",
+)?
+
+assert key.algorithm() == .Ed25519
+assert key.comment == "user@example.com"
+assert key.fingerprint_sha256()?.to_str() == "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ"
+assert key.fingerprint_md5()?.to_str() == "MD5:ae:6f:ba:1b:70:2c:ae:c7:5c:ab:6e:4d:5e:d4:c7:23"
+
+// Constant-time fingerprint comparison
+let expected: ssh_key.Fingerprint = ssh_key.Fingerprint.parse(
+    "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ",
+)?
+assert key.fingerprint_sha256()?.ct_eq(expected)
+```
+
+### OpenSSH Certificates (`Certificate`)
+
+```blood
+let cert: ssh_key.Certificate = ssh_key.Certificate.from_openssh(cert_line)?
+
+assert cert.cert_type.is_host()
+assert cert.is_valid_at(1750000000u64)
+assert cert.is_valid_principal("host.example.com")
+
+// Verify RFC 8032 Ed25519 CA signature over exact signed TBS bytes (`cert.signed_data()`)
+cert.verify_ed25519()?
+```
+
+### OpenSSH Private Keys (`PrivateKey`)
+
+```blood
+let priv_key: ssh_key.PrivateKey = ssh_key.PrivateKey.from_openssh(pem_text)?
+assert !priv_key.is_encrypted()
+assert priv_key.algorithm() == .Ed25519
+
+if priv_key.key_data is .Ed25519(kp) {
+    assert kp.verify_seed()
+}
+
+// Re-encode to canonical 70-column OpenSSH PEM & wipe secret material in place
+let pem_out: str = priv_key.to_openssh()?
+priv_key.wipe()
+```
+
+### `authorized_keys`
+
+```blood
+let entries: Vec<ssh_key.AuthorizedKeyEntry> = ssh_key.parse_authorized_keys(file_text)?
+for entry in entries {
+    if entry.has_flag("no-X11-forwarding") {
+        let from_opt: Option<str> = entry.get_option("from")
+        let _ = from_opt
+    }
+}
+```
+
+### `known_hosts` (Wildcards, Negation, `[host]:port` & Hashed `|1|...` HMAC-SHA1)
+
+```blood
+let entries: Vec<ssh_key.KnownHostEntry> = ssh_key.parse_known_hosts(known_hosts_text)?
+for entry in entries {
+    if entry.matches_host_port("192.0.2.1", 2222u16) {
+        assert !entry.is_revoked()
+    }
+}
+```
+
+### RFC 4251 Wire Encoding (`Reader`, `Writer`, `Mpint`)
+
+```blood
+let w: ssh_key.Writer = ssh_key.Writer.with_capacity(64u64)
+w.write_u32(0x29b7_f4aau32)
+w.write_str("ssh-ed25519")?
+w.write_mpint(ssh_key.Mpint.from_u64(65537u64))?
+w.write_name_list(["ssh-ed25519", "rsa-sha2-512"])?
+
+let r: ssh_key.Reader = ssh_key.Reader.new(w.as_bytes())
+assert r.read_u32()? == 0x29b7_f4aau32
+assert r.read_str()? == "ssh-ed25519"
+assert r.read_mpint()? == ssh_key.Mpint.from_u64(65537u64)
+let algs: Vec<str> = r.read_name_list()?
+assert algs.len() == 2u64
+r.finish()?
+```
+
+## Architecture
+
+| File | Responsibility |
+|---|---|
+| `error.blood` | Zero-alloc `@derive(Copy, Eq, Show)` `SshError` enum + human-readable `SshError.format` |
+| `encoding.blood` | RFC 4251 §5 `@derive(Copy)` zero-alloc `Reader` (with anti-DoS `max_len` & bounded sub-readers), single-buffer `Writer` (with in-place `begin_prefixed`/`end_prefixed`), strict & lenient `Mpint`, and `name-list` |
+| `algorithm.blood` | `Algorithm` (`Ed25519`, `Rsa` incl. RFC 8332 `rsa-sha2-256/512`, `Ecdsa`, `Dsa`, `SkEd25519`, `SkEcdsaSha2NistP256`, custom `Other`), certificate identifiers (`*-cert-v01@openssh.com`), `EcdsaCurve`, `HashAlg`, `Cipher`, `KdfAlg`, and `Kdf` |
+| `fingerprint.blood` | `Fingerprint` (SHA-256, MD5, SHA-512), constant-time `ct_eq` / `std.Eq`, zero-alloc `fingerprint_*_bytes`, and strict `Fingerprint.parse` / `to_str` |
+| `public.blood` | `PublicKey`, `KeyData`, key-specific structs (`Ed25519`, `Rsa`, `Ecdsa` strict uncompressed SEC1 65/97/133B, `Dsa`, `SkEd25519`, `SkEcdsaSha2NistP256`, `Opaque`), OpenSSH single-line & binary wire codecs |
+| `certificate.blood` | `Certificate` (`PROTOCOL.certkeys`), `CertType`, `Signature`, exact TBS preservation (`signed_data()`), `is_valid_at`, `is_valid_principal`, sorted critical options & extensions, and RFC 8032 Ed25519 CA `verify_ed25519` / `sign_ed25519` |
+| `private.blood` | `PrivateKey` (`PROTOCOL.key`), 70-column PEM armor codec, unencrypted keypair decode/encode with strict `checkint` & `1..=k` padding checks, lossless encrypted key preservation (AES-CBC/CTR/GCM, ChaCha20-Poly1305, 3DES + bcrypt KDF metadata), and `wipe()` |
+| `authorized_keys.blood` | Multi-line `authorized_keys` parser/serializer with structured `AuthKeyOption` (`Flag` & `KeyValue`), quoted values with `\"` / `\\` escapes and embedded spaces/commas, and case-insensitive option lookups |
+| `known_hosts.blood` | Multi-line `known_hosts` parser/serializer with `@cert-authority`/`@revoked` markers, iterative ReDoS-safe `*`/`?` globbing, `!negation`, `[host]:port`, and constant-time HMAC-SHA1 verification for `|1|<salt>|<hash>` |
+
+## Parity Matrix vs Upstream `RustCrypto/SSH`
+
+| Feature | `RustCrypto/SSH` (`ssh-encoding` + `ssh-key`) | `Blood-Libs/ssh-key` | Notes |
+|---|---|---|---|
+| RFC 4251 wire codec (`u8`, `bool`, `u32`, `u64`, `string`, `mpint`, `name-list`) | `Decoder` / `Writer` / `Mpint` | `Reader` (`@derive(Copy)`) / `Writer` / `Mpint` | Strict RFC 4251 §5 minimal `mpint` + lenient option; `@budget(max_heap_allocs: 0)` proven |
+| Public keys (`Ed25519`, `RSA`, `ECDSA P-256/384/521`, `DSA`, `SK-*`, custom `Other`) | `PublicKey` / `KeyData` | `PublicKey` / `KeyData` | Exact OpenSSH & wire roundtrip on all upstream fixtures; strict uncompressed SEC1 lengths |
+| Fingerprints (`SHA256`, `MD5`, `SHA512`) | `Fingerprint` (SHA-256 / SHA-512) | `Fingerprint` (SHA-256 / MD5 / SHA-512) | Adds OpenSSH legacy `MD5:aa:bb:...`, constant-time `ct_eq`, zero-alloc raw byte APIs |
+| OpenSSH Certificates (`PROTOCOL.certkeys`) | `Certificate` / `Builder` / `Signature` | `Certificate` / `Signature` / `sign_ed25519` / `verify_ed25519` | Exact TBS `signed_data()`, real RFC 8032 Ed25519 CA verification, `<= 256` principals, sorted options |
+| OpenSSH Private Keys (`PROTOCOL.key`, unencrypted) | `PrivateKey` / `KeypairData` | `PrivateKey` / `KeypairData` | Full Ed25519/RSA/ECDSA/DSA/SK/Opaque decode/encode, `checkint`, strict `1..=k` padding, `wipe()` |
+| OpenSSH Private Keys (encrypted) | Parse + bcrypt-pbkdf + AES/ChaCha20 decrypt | Lossless parse/serialize of header, cipher, bcrypt salt/rounds, public key, ciphertext & AEAD tag | Passphrase decryption (`bcrypt-pbkdf`) deferred to phase 2 |
+| `authorized_keys` | `AuthorizedKeys` / `ConfigOpts` | `parse_authorized_keys` / `AuthKeyOption` | Structured `Flag` & `KeyValue` with `\"` escapes and spaces inside quotes |
+| `known_hosts` | `KnownHosts` / `HostPatterns` (parse only) | `parse_known_hosts` / `matches_host` / `matches_host_port` | Adds ReDoS-safe `*`/`?` globs, `!negation`, `[host]:port`, and real HMAC-SHA1 `|1|...` verification |
+| PuTTY PPK (`*.ppk`), `SSHSIG`, ML-DSA composite keys, RSA/ECDSA/DSA crypto signing | Optional Cargo features | Not in `v0.1.0` | Explicitly out of scope for `v0.1.0`; documented below |
+
+## Known Limitations (`v0.1.0`)
+
+- **Passphrase-protected private keys:** `PrivateKey.from_openssh` parses, validates, and losslessly roundtrips encrypted keys (preserving `cipher`, `kdf` bcrypt `salt`/`rounds`, plaintext `public_key`, `ciphertext`, and 16-byte AEAD `auth_tag`), but passphrase decryption (`bcrypt-pbkdf` + OpenSSH symmetric cipher decryption) is not yet implemented.
+- **Signature verification & signing:** Real RFC 8032 Ed25519 signature verification (`Certificate.verify_ed25519`) and signing (`Certificate.sign_ed25519`) are included; RSA, ECDSA (P-256/384/521), and DSA cryptographic verification/signing are structurally validated (signature framing, mpint bounds) but not cryptographically verified in `v0.1.0`.
+- **Additional formats:** PuTTY `.ppk`, `SSHSIG` (`-----BEGIN SSH SIGNATURE-----`), and draft post-quantum ML-DSA keys are not included in `v0.1.0`.
+- **Filesystem helpers:** By design (`caps: []`), `ssh_key` performs no filesystem I/O; pass file contents read by your application into `from_openssh`, `parse_authorized_keys`, or `parse_known_hosts`.
+
+## Credits & License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE.md](NOTICE.md) for upstream credits (`RustCrypto/SSH` @ `5c890923edfde66be3b4e2b699dfe1c57b86df55`) and RFC attributions.

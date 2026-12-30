@@ -1,0 +1,554 @@
+/// SSH key algorithms, elliptic curves, hash algorithms, private-key ciphers, and KDF metadata.
+///
+/// Covers all standard OpenSSH public key, certificate (`*-cert-v01@openssh.com`), and RFC 8332
+/// RSA SHA-2 identifiers, plus RFC 4251 §6 custom `name@domain` algorithm names.
+namespace ssh_key
+
+/// Maximum length of an RFC 4251 §6 algorithm name (`name@domain`).
+pub const MAX_ALGORITHM_NAME_LEN: u64 = 64u64
+
+/// Maximum length of a certificate algorithm identifier (`MAX_ALGORITHM_NAME_LEN + "-cert-v01".len()`).
+pub const MAX_CERT_ALGORITHM_LEN: u64 = 73u64
+
+/// Maximum bcrypt-pbkdf round count accepted by OpenSSH (`1 << 20`).
+pub const MAX_BCRYPT_ROUNDS: u32 = 1_048_576u32
+
+// ---------------------------------------------------------------------------
+// EcdsaCurve — NIST elliptic curves (RFC 5656)
+// ---------------------------------------------------------------------------
+
+/// Elliptic curves supported for SSH ECDSA keys and certificates (RFC 5656).
+@derive(Copy, Eq, Show)
+pub enum EcdsaCurve {
+    /// NIST P-256 (`nistp256`, secp256r1).
+    NistP256,
+    /// NIST P-384 (`nistp384`, secp384r1).
+    NistP384,
+    /// NIST P-521 (`nistp521`, secp521r1).
+    NistP521,
+}
+
+/// Parse an SSH ECDSA curve identifier (`"nistp256"`, `"nistp384"`, `"nistp521"`).
+pub fn EcdsaCurve.parse(s: str) -> EcdsaCurve fails { SshError } {
+    if s == "nistp256" { return .NistP256 }
+    if s == "nistp384" { return .NistP384 }
+    if s == "nistp521" { return .NistP521 }
+    fail SshError.UnknownAlgorithm
+}
+
+/// Wire string identifier for `c`.
+@inline
+pub fn EcdsaCurve.as_str(c: EcdsaCurve) -> str {
+    match c {
+        .NistP256 => "nistp256",
+        .NistP384 => "nistp384",
+        .NistP521 => "nistp521",
+    }
+}
+
+/// Field element / scalar byte width for `c` (32, 48, or 66 bytes).
+@inline
+pub fn EcdsaCurve.field_size(c: EcdsaCurve) -> u64 {
+    match c {
+        .NistP256 => 32u64,
+        .NistP384 => 48u64,
+        .NistP521 => 66u64,
+    }
+}
+
+/// Exact byte length of an uncompressed SEC1 point (`0x04 || X || Y`) for `c` (65, 97, or 133 bytes).
+@inline
+pub fn EcdsaCurve.uncompressed_point_len(c: EcdsaCurve) -> u64 {
+    match c {
+        .NistP256 => 65u64,
+        .NistP384 => 97u64,
+        .NistP521 => 133u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// HashAlg — SHA-2 hash identifiers (RFC 8332 & fingerprints)
+// ---------------------------------------------------------------------------
+
+/// Hash algorithms used by RSA SHA-2 signatures (RFC 8332) and fingerprints.
+@derive(Copy, Eq, Show)
+pub enum HashAlg {
+    /// SHA-256 (32-byte digest).
+    Sha256,
+    /// SHA-512 (64-byte digest).
+    Sha512,
+}
+
+/// Parse `"sha256"` or `"sha512"`.
+pub fn HashAlg.parse(s: str) -> HashAlg fails { SshError } {
+    if s == "sha256" { return .Sha256 }
+    if s == "sha512" { return .Sha512 }
+    fail SshError.UnknownAlgorithm
+}
+
+/// Wire string identifier for `h`.
+@inline
+pub fn HashAlg.as_str(h: HashAlg) -> str {
+    match h {
+        .Sha256 => "sha256",
+        .Sha512 => "sha512",
+    }
+}
+
+/// Digest byte size for `h` (32 or 64).
+@inline
+pub fn HashAlg.digest_size(h: HashAlg) -> u64 {
+    match h {
+        .Sha256 => 32u64,
+        .Sha512 => 64u64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Algorithm — SSH digital signature & key algorithms
+// ---------------------------------------------------------------------------
+
+/// SSH key and signature algorithm identifier.
+@derive(Eq, Show)
+pub enum Algorithm {
+    /// Digital Signature Algorithm (`ssh-dss`).
+    Dsa,
+    /// ECDSA over a NIST curve (`ecdsa-sha2-nistp256/384/521`).
+    Ecdsa(EcdsaCurve),
+    /// Ed25519 (`ssh-ed25519`).
+    Ed25519,
+    /// RSA (`ssh-rsa` when `hash == .None`, `rsa-sha2-256` / `rsa-sha2-512` per RFC 8332).
+    Rsa { pub hash: Option<HashAlg> },
+    /// FIDO/U2F Security Key ECDSA/NIST P-256 (`sk-ecdsa-sha2-nistp256@openssh.com`).
+    SkEcdsaSha2NistP256,
+    /// FIDO/U2F Security Key Ed25519 (`sk-ssh-ed25519@openssh.com`).
+    SkEd25519,
+    /// Custom RFC 4251 §6 vendor algorithm (`name@domain`).
+    Other(str),
+}
+
+/// Validate a custom RFC 4251 §6 `name@domain` algorithm string (printable ASCII, `<= max_len`,
+/// exactly one `'@'`, non-empty name and domain). Returns the byte index of `'@'`.
+priv fn validate_custom_algorithm_str(s: str, max_len: u64) -> u64 fails { SshError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n == 0u64 || n > max_len {
+        fail SshError.UnknownAlgorithm
+    }
+    let at_pos: u64 = n
+    let at_count: u64 = 0u64
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if b < 0x21u8 || b > 0x7eu8 || b == 44u8 {
+            fail SshError.UnknownAlgorithm
+        }
+        if b == 64u8 {
+            at_pos = i
+            at_count += 1u64
+        }
+    }
+    if at_count != 1u64 || at_pos == 0u64 || at_pos + 1u64 >= n {
+        fail SshError.UnknownAlgorithm
+    }
+    at_pos
+}
+
+/// Convenience constructor for legacy/key-type `ssh-rsa` (`hash: .None`).
+@inline
+pub fn Algorithm.rsa() -> Algorithm {
+    Algorithm.Rsa { hash: .None }
+}
+
+/// Convenience constructor for RFC 8332 `rsa-sha2-256`.
+@inline
+pub fn Algorithm.rsa_sha2_256() -> Algorithm {
+    Algorithm.Rsa { hash: .Some(.Sha256) }
+}
+
+/// Convenience constructor for RFC 8332 `rsa-sha2-512`.
+@inline
+pub fn Algorithm.rsa_sha2_512() -> Algorithm {
+    Algorithm.Rsa { hash: .Some(.Sha512) }
+}
+
+/// Convenience constructor for `ecdsa-sha2-nistp256`.
+@inline
+pub fn Algorithm.ecdsa_p256() -> Algorithm {
+    Algorithm.Ecdsa(.NistP256)
+}
+
+/// Convenience constructor for `ecdsa-sha2-nistp384`.
+@inline
+pub fn Algorithm.ecdsa_p384() -> Algorithm {
+    Algorithm.Ecdsa(.NistP384)
+}
+
+/// Convenience constructor for `ecdsa-sha2-nistp521`.
+@inline
+pub fn Algorithm.ecdsa_p521() -> Algorithm {
+    Algorithm.Ecdsa(.NistP521)
+}
+
+/// Parse an SSH key/signature algorithm identifier (not a certificate type).
+pub fn Algorithm.parse(s: str) -> Algorithm fails { SshError } {
+    if s == "ssh-ed25519" { return .Ed25519 }
+    if s == "ssh-rsa" { return .Rsa { hash: .None } }
+    if s == "rsa-sha2-256" { return .Rsa { hash: .Some(.Sha256) } }
+    if s == "rsa-sha2-512" { return .Rsa { hash: .Some(.Sha512) } }
+    if s == "ecdsa-sha2-nistp256" { return .Ecdsa(.NistP256) }
+    if s == "ecdsa-sha2-nistp384" { return .Ecdsa(.NistP384) }
+    if s == "ecdsa-sha2-nistp521" { return .Ecdsa(.NistP521) }
+    if s == "ssh-dss" { return .Dsa }
+    if s == "sk-ssh-ed25519@openssh.com" { return .SkEd25519 }
+    if s == "sk-ecdsa-sha2-nistp256@openssh.com" { return .SkEcdsaSha2NistP256 }
+    // Reject OpenSSH certificate identifiers passed to key algorithm parser
+    if Algorithm.is_cert_str(s) {
+        fail SshError.UnknownAlgorithm
+    }
+    let _ = validate_custom_algorithm_str(s, MAX_ALGORITHM_NAME_LEN)?
+    .Other(s.clone())
+}
+
+/// Parse an OpenSSH certificate algorithm identifier (`*-cert-v01@openssh.com` or custom `name-cert-v01@domain`)
+/// and return the corresponding subject key `Algorithm`.
+pub fn Algorithm.parse_cert(s: str) -> Algorithm fails { SshError } {
+    if s == "ssh-ed25519-cert-v01@openssh.com" { return .Ed25519 }
+    if s == "ssh-rsa-cert-v01@openssh.com" { return .Rsa { hash: .None } }
+    if s == "rsa-sha2-256-cert-v01@openssh.com" { return .Rsa { hash: .Some(.Sha256) } }
+    if s == "rsa-sha2-512-cert-v01@openssh.com" { return .Rsa { hash: .Some(.Sha512) } }
+    if s == "ecdsa-sha2-nistp256-cert-v01@openssh.com" { return .Ecdsa(.NistP256) }
+    if s == "ecdsa-sha2-nistp384-cert-v01@openssh.com" { return .Ecdsa(.NistP384) }
+    if s == "ecdsa-sha2-nistp521-cert-v01@openssh.com" { return .Ecdsa(.NistP521) }
+    if s == "ssh-dss-cert-v01@openssh.com" { return .Dsa }
+    if s == "sk-ssh-ed25519-cert-v01@openssh.com" { return .SkEd25519 }
+    if s == "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com" { return .SkEcdsaSha2NistP256 }
+
+    // Custom `name-cert-v01@domain` -> `name@domain`
+    let at_pos: u64 = validate_custom_algorithm_str(s, MAX_CERT_ALGORITHM_LEN)?
+    let prefix: view str = s[0u64..at_pos]
+    let suffix: str = "-cert-v01"
+    if !prefix.ends_with(suffix) || prefix.len() <= suffix.len() {
+        fail SshError.UnknownAlgorithm
+    }
+    let name_len: u64 = prefix.len() - suffix.len()
+    let base_name: str = ""
+    base_name.push(s[0u64..name_len])
+    base_name.push(s[at_pos..s.len()])
+    let _ = validate_custom_algorithm_str(base_name, MAX_ALGORITHM_NAME_LEN)?
+    .Other(base_name)
+}
+
+/// True if `s` is a valid OpenSSH certificate algorithm string (`*-cert-v01@*`).
+pub fn Algorithm.is_cert_str(s: str) -> bool {
+    if s == "ssh-ed25519-cert-v01@openssh.com"
+        || s == "ssh-rsa-cert-v01@openssh.com"
+        || s == "rsa-sha2-256-cert-v01@openssh.com"
+        || s == "rsa-sha2-512-cert-v01@openssh.com"
+        || s == "ecdsa-sha2-nistp256-cert-v01@openssh.com"
+        || s == "ecdsa-sha2-nistp384-cert-v01@openssh.com"
+        || s == "ecdsa-sha2-nistp521-cert-v01@openssh.com"
+        || s == "ssh-dss-cert-v01@openssh.com"
+        || s == "sk-ssh-ed25519-cert-v01@openssh.com"
+        || s == "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com"
+    {
+        return true
+    }
+    let res: Result<u64, SshError> = try validate_custom_algorithm_str(s, MAX_CERT_ALGORITHM_LEN)
+    if res is .Ok(at_pos) {
+        let prefix: view str = s[0u64..at_pos]
+        return prefix.ends_with("-cert-v01") && prefix.len() > 9u64
+    }
+    false
+}
+
+/// Wire string identifier for key/signature algorithm `a`.
+pub fn Algorithm.as_str(a: Algorithm) -> str {
+    match a {
+        .Dsa => "ssh-dss",
+        .Ecdsa(c) => match c {
+            .NistP256 => "ecdsa-sha2-nistp256",
+            .NistP384 => "ecdsa-sha2-nistp384",
+            .NistP521 => "ecdsa-sha2-nistp521",
+        },
+        .Ed25519 => "ssh-ed25519",
+        .Rsa { hash } => match hash {
+            .None => "ssh-rsa",
+            .Some(.Sha256) => "rsa-sha2-256",
+            .Some(.Sha512) => "rsa-sha2-512",
+        },
+        .SkEcdsaSha2NistP256 => "sk-ecdsa-sha2-nistp256@openssh.com",
+        .SkEd25519 => "sk-ssh-ed25519@openssh.com",
+        .Other(name) => name.clone(),
+    }
+}
+
+/// OpenSSH certificate type string identifier corresponding to subject algorithm `a`.
+pub fn Algorithm.cert_type_str(a: Algorithm) -> str {
+    match a {
+        .Dsa => "ssh-dss-cert-v01@openssh.com",
+        .Ecdsa(c) => match c {
+            .NistP256 => "ecdsa-sha2-nistp256-cert-v01@openssh.com",
+            .NistP384 => "ecdsa-sha2-nistp384-cert-v01@openssh.com",
+            .NistP521 => "ecdsa-sha2-nistp521-cert-v01@openssh.com",
+        },
+        .Ed25519 => "ssh-ed25519-cert-v01@openssh.com",
+        .Rsa { hash } => match hash {
+            .None => "ssh-rsa-cert-v01@openssh.com",
+            .Some(.Sha256) => "rsa-sha2-256-cert-v01@openssh.com",
+            .Some(.Sha512) => "rsa-sha2-512-cert-v01@openssh.com",
+        },
+        .SkEcdsaSha2NistP256 => "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        .SkEd25519 => "sk-ssh-ed25519-cert-v01@openssh.com",
+        .Other(name) => {
+            let bytes: [u8] = name
+            let n: u64 = bytes.len()
+            let at_pos: u64 = 0u64
+            while at_pos < n && bytes[at_pos] != 64u8 {
+                at_pos += 1u64
+            }
+            if at_pos < n {
+                let out: str = ""
+                out.push(name[0u64..at_pos])
+                out.push("-cert-v01")
+                out.push(name[at_pos..n])
+                out
+            } else {
+                let out: str = name.clone()
+                out.push("-cert-v01@openssh.com")
+                out
+            }
+        }
+    }
+}
+
+/// Predicate helpers for `Algorithm`.
+@inline pub fn Algorithm.is_dsa(a: Algorithm) -> bool { a is .Dsa }
+@inline pub fn Algorithm.is_ecdsa(a: Algorithm) -> bool { a is .Ecdsa(_) }
+@inline pub fn Algorithm.is_ed25519(a: Algorithm) -> bool { a is .Ed25519 }
+@inline pub fn Algorithm.is_rsa(a: Algorithm) -> bool { a is .Rsa { .. } }
+@inline pub fn Algorithm.is_sk_ed25519(a: Algorithm) -> bool { a is .SkEd25519 }
+@inline pub fn Algorithm.is_sk_ecdsa_p256(a: Algorithm) -> bool { a is .SkEcdsaSha2NistP256 }
+@inline pub fn Algorithm.is_other(a: Algorithm) -> bool { a is .Other(_) }
+
+// ---------------------------------------------------------------------------
+// Cipher — OpenSSH private key ciphers
+// ---------------------------------------------------------------------------
+
+/// Symmetric cipher identifiers supported in OpenSSH private key headers.
+@derive(Copy, Eq, Show)
+pub enum Cipher {
+    /// Unencrypted (`none`).
+    None,
+    /// `aes128-cbc`
+    Aes128Cbc,
+    /// `aes192-cbc`
+    Aes192Cbc,
+    /// `aes256-cbc`
+    Aes256Cbc,
+    /// `aes128-ctr`
+    Aes128Ctr,
+    /// `aes192-ctr`
+    Aes192Ctr,
+    /// `aes256-ctr`
+    Aes256Ctr,
+    /// `aes128-gcm@openssh.com`
+    Aes128Gcm,
+    /// `aes256-gcm@openssh.com`
+    Aes256Gcm,
+    /// `chacha20-poly1305@openssh.com`
+    ChaCha20Poly1305,
+    /// `3des-cbc`
+    TdesCbc,
+}
+
+/// Parse an OpenSSH cipher identifier string.
+pub fn Cipher.parse(s: str) -> Cipher fails { SshError } {
+    if s == "none" { return .None }
+    if s == "aes128-cbc" { return .Aes128Cbc }
+    if s == "aes192-cbc" { return .Aes192Cbc }
+    if s == "aes256-cbc" { return .Aes256Cbc }
+    if s == "aes128-ctr" { return .Aes128Ctr }
+    if s == "aes192-ctr" { return .Aes192Ctr }
+    if s == "aes256-ctr" { return .Aes256Ctr }
+    if s == "aes128-gcm@openssh.com" { return .Aes128Gcm }
+    if s == "aes256-gcm@openssh.com" { return .Aes256Gcm }
+    if s == "chacha20-poly1305@openssh.com" { return .ChaCha20Poly1305 }
+    if s == "3des-cbc" { return .TdesCbc }
+    fail SshError.UnknownCipher
+}
+
+/// Wire string identifier for `c`.
+pub fn Cipher.as_str(c: Cipher) -> str {
+    match c {
+        .None => "none",
+        .Aes128Cbc => "aes128-cbc",
+        .Aes192Cbc => "aes192-cbc",
+        .Aes256Cbc => "aes256-cbc",
+        .Aes128Ctr => "aes128-ctr",
+        .Aes192Ctr => "aes192-ctr",
+        .Aes256Ctr => "aes256-ctr",
+        .Aes128Gcm => "aes128-gcm@openssh.com",
+        .Aes256Gcm => "aes256-gcm@openssh.com",
+        .ChaCha20Poly1305 => "chacha20-poly1305@openssh.com",
+        .TdesCbc => "3des-cbc",
+    }
+}
+
+/// Block size in bytes used for OpenSSH private key padding alignment (8 or 16).
+@inline
+pub fn Cipher.block_size(c: Cipher) -> u64 {
+    match c {
+        .None | .ChaCha20Poly1305 | .TdesCbc => 8u64,
+        .Aes128Cbc | .Aes192Cbc | .Aes256Cbc
+        | .Aes128Ctr | .Aes192Ctr | .Aes256Ctr
+        | .Aes128Gcm | .Aes256Gcm => 16u64,
+    }
+}
+
+/// Shortest padding length required to align `input_size` to `c.block_size()`.
+@inline
+pub fn Cipher.padding_len(c: Cipher, input_size: u64) -> u64 {
+    let bs: u64 = c.block_size()
+    let rem: u64 = input_size % bs
+    if rem == 0u64 { 0u64 } else { bs - rem }
+}
+
+/// True if `c` is an AEAD cipher that appends a 16-byte authentication tag after ciphertext.
+@inline
+pub fn Cipher.has_tag(c: Cipher) -> bool {
+    c is .Aes128Gcm | .Aes256Gcm | .ChaCha20Poly1305
+}
+
+/// True if `c` is `Cipher.None` (unencrypted).
+@inline
+pub fn Cipher.is_none(c: Cipher) -> bool {
+    c is .None
+}
+
+/// True if `c` encrypts the private key section.
+@inline
+pub fn Cipher.is_encrypted(c: Cipher) -> bool {
+    !(c is .None)
+}
+
+/// Key and IV sizes `(key_bytes, iv_bytes)` for encrypted ciphers, or `.None` for `Cipher.None`.
+pub fn Cipher.key_and_iv_size(c: Cipher) -> Option<(u64, u64)> {
+    match c {
+        .None => .None,
+        .Aes128Cbc | .Aes128Ctr => .Some((16u64, 16u64)),
+        .Aes192Cbc | .Aes192Ctr => .Some((24u64, 16u64)),
+        .Aes256Cbc | .Aes256Ctr => .Some((32u64, 16u64)),
+        .Aes128Gcm => .Some((16u64, 12u64)),
+        .Aes256Gcm => .Some((32u64, 12u64)),
+        .ChaCha20Poly1305 => .Some((32u64, 8u64)),
+        .TdesCbc => .Some((24u64, 8u64)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// KdfAlg & Kdf — OpenSSH private key KDF metadata
+// ---------------------------------------------------------------------------
+
+/// Key Derivation Function (KDF) algorithm identifiers.
+@derive(Copy, Eq, Show)
+pub enum KdfAlg {
+    /// No KDF (`none`).
+    None,
+    /// OpenSSH `bcrypt` (bcrypt-pbkdf).
+    Bcrypt,
+}
+
+/// Parse `"none"` or `"bcrypt"`.
+pub fn KdfAlg.parse(s: str) -> KdfAlg fails { SshError } {
+    if s == "none" { return .None }
+    if s == "bcrypt" { return .Bcrypt }
+    fail SshError.UnknownKdf
+}
+
+/// Wire string identifier for `k`.
+@inline
+pub fn KdfAlg.as_str(k: KdfAlg) -> str {
+    match k {
+        .None => "none",
+        .Bcrypt => "bcrypt",
+    }
+}
+
+/// KDF configuration stored in an OpenSSH private key header.
+@derive(Eq)
+pub enum Kdf {
+    /// Unencrypted key (`kdfname == "none"`, empty `kdfoptions`).
+    None,
+    /// `bcrypt-pbkdf` with salt and round count (`1..=1_048_576`).
+    Bcrypt {
+        pub salt: Vec<u8>,
+        pub rounds: u32,
+    },
+}
+
+/// Return the `KdfAlg` for this `Kdf`.
+@inline
+pub fn Kdf.algorithm(k: Kdf) -> KdfAlg {
+    match k {
+        .None => .None,
+        .Bcrypt { .. } => .Bcrypt,
+    }
+}
+
+/// True if this KDF is `Kdf.None`.
+@inline
+pub fn Kdf.is_none(k: Kdf) -> bool {
+    k is .None
+}
+
+/// True if this KDF is `Kdf.Bcrypt`.
+@inline
+pub fn Kdf.is_bcrypt(k: Kdf) -> bool {
+    k is .Bcrypt { .. }
+}
+
+/// Decode `kdfname` and `kdfoptions` from an OpenSSH private key wire stream.
+pub fn Kdf.decode(mut r: Reader) -> Kdf fails { SshError } {
+    let name: str = r.read_str()?
+    let alg: KdfAlg = KdfAlg.parse(name)?
+    let opts: Reader = r.read_prefixed_reader()?
+    match alg {
+        .None => {
+            if !opts.is_finished() {
+                fail SshError.InvalidKdfOptions
+            }
+            .None
+        }
+        .Bcrypt => {
+            let salt: Vec<u8> = opts.read_bytes()?
+            let rounds: u32 = opts.read_u32()?
+            if !opts.is_finished() {
+                fail SshError.InvalidKdfOptions
+            }
+            if rounds == 0u32 || rounds > MAX_BCRYPT_ROUNDS {
+                fail SshError.InvalidKdfOptions
+            }
+            .Bcrypt { salt: salt, rounds: rounds }
+        }
+    }
+}
+
+/// Encode `kdfname` and `kdfoptions` into an OpenSSH private key wire stream.
+pub fn Kdf.encode(k: Kdf, mut w: Writer) fails { SshError } {
+    match k {
+        .None => {
+            w.write_str("none")?
+            w.write_u32(0u32)
+        }
+        .Bcrypt { salt, rounds } => {
+            if rounds == 0u32 || rounds > MAX_BCRYPT_ROUNDS {
+                fail SshError.InvalidKdfOptions
+            }
+            w.write_str("bcrypt")?
+            let mark: u64 = w.begin_prefixed()
+            w.write_bytes(salt.view_of())?
+            w.write_u32(rounds)
+            w.end_prefixed(mark)?
+        }
+    }
+}

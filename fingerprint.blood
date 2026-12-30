@@ -1,0 +1,289 @@
+/// SSH public key fingerprints: SHA-256 (`SHA256:<base64-no-pad>`), MD5 (`MD5:aa:bb:...`),
+/// and SHA-512 (`SHA512:<base64-no-pad>`), with constant-time equality and zero-allocation
+/// raw digest helpers verified under `@budget(max_heap_allocs: 0)`.
+namespace ssh_key
+
+/// Supported SSH fingerprint hash formats.
+@derive(Copy, Eq, Show)
+pub enum FingerprintAlg {
+    /// SHA-256 (`SHA256:<43-char unpadded Base64>`, modern OpenSSH default).
+    Sha256,
+    /// Legacy MD5 (`MD5:<16 colon-separated lowercase hex bytes>`).
+    Md5,
+    /// SHA-512 (`SHA512:<86-char unpadded Base64>`).
+    Sha512,
+}
+
+/// SSH public key fingerprint (SHA-256, MD5, or SHA-512) stored inline with zero heap allocation.
+@derive(Copy)
+pub enum Fingerprint {
+    /// 32-byte SHA-256 digest (`SHA256:...`).
+    Sha256([u8; 32]),
+    /// 16-byte MD5 digest (`MD5:aa:bb:...`).
+    Md5([u8; 16]),
+    /// 64-byte SHA-512 digest (`SHA512:...`).
+    Sha512([u8; 64]),
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation wire-bytes fingerprint primitives
+// ---------------------------------------------------------------------------
+
+/// Compute the raw 32-byte SHA-256 fingerprint digest over SSH public key wire bytes.
+/// Guaranteed zero heap allocations (`@budget(max_heap_allocs: 0)`).
+@inline
+pub fn fingerprint_sha256_bytes(key_wire: [u8]) -> [u8; 32] {
+    std.crypto.sha256(key_wire)
+}
+
+/// Compute the raw 32-byte SHA-256 fingerprint digest directly into `out[0..32]`.
+/// Guaranteed zero heap allocations.
+@inline
+pub fn fingerprint_sha256_into(key_wire: [u8], mut out: [u8]) requires out.len() >= 32u64 {
+    std.crypto.sha256_into(key_wire, mut out[0u64..32u64])
+}
+
+/// Compute the raw 16-byte MD5 fingerprint digest over SSH public key wire bytes.
+/// Guaranteed zero heap allocations.
+@inline
+pub fn fingerprint_md5_bytes(key_wire: [u8]) -> [u8; 16] {
+    std.crypto.md5(key_wire)
+}
+
+/// Compute the raw 16-byte MD5 fingerprint digest directly into `out[0..16]`.
+/// Guaranteed zero heap allocations.
+@inline
+pub fn fingerprint_md5_into(key_wire: [u8], mut out: [u8]) requires out.len() >= 16u64 {
+    std.crypto.md5_into(key_wire, mut out[0u64..16u64])
+}
+
+/// Compute the raw 64-byte SHA-512 fingerprint digest over SSH public key wire bytes.
+/// Guaranteed zero heap allocations.
+@inline
+pub fn fingerprint_sha512_bytes(key_wire: [u8]) -> [u8; 64] {
+    std.crypto.sha512(key_wire)
+}
+
+// ---------------------------------------------------------------------------
+// Constructors & accessors
+// ---------------------------------------------------------------------------
+
+/// Build a SHA-256 `Fingerprint` directly from SSH public key wire bytes (zero heap allocations).
+@inline
+pub fn Fingerprint.from_wire_sha256(key_wire: [u8]) -> Fingerprint {
+    .Sha256(fingerprint_sha256_bytes(key_wire))
+}
+
+/// Build an MD5 `Fingerprint` directly from SSH public key wire bytes (zero heap allocations).
+@inline
+pub fn Fingerprint.from_wire_md5(key_wire: [u8]) -> Fingerprint {
+    .Md5(fingerprint_md5_bytes(key_wire))
+}
+
+/// Build a SHA-512 `Fingerprint` directly from SSH public key wire bytes (zero heap allocations).
+@inline
+pub fn Fingerprint.from_wire_sha512(key_wire: [u8]) -> Fingerprint {
+    .Sha512(fingerprint_sha512_bytes(key_wire))
+}
+
+/// Return the hash algorithm of `fp`.
+@inline
+pub fn Fingerprint.algorithm(fp: Fingerprint) -> FingerprintAlg {
+    match fp {
+        .Sha256(_) => .Sha256,
+        .Md5(_) => .Md5,
+        .Sha512(_) => .Sha512,
+    }
+}
+
+/// Uppercase algorithm prefix (`"SHA256"`, `"MD5"`, or `"SHA512"`).
+@inline
+pub fn Fingerprint.prefix(fp: Fingerprint) -> str {
+    match fp {
+        .Sha256(_) => "SHA256",
+        .Md5(_) => "MD5",
+        .Sha512(_) => "SHA512",
+    }
+}
+
+/// True if `fp` is a SHA-256 fingerprint.
+@inline
+pub fn Fingerprint.is_sha256(fp: Fingerprint) -> bool {
+    fp is .Sha256(_)
+}
+
+/// True if `fp` is an MD5 fingerprint.
+@inline
+pub fn Fingerprint.is_md5(fp: Fingerprint) -> bool {
+    fp is .Md5(_)
+}
+
+/// True if `fp` is a SHA-512 fingerprint.
+@inline
+pub fn Fingerprint.is_sha512(fp: Fingerprint) -> bool {
+    fp is .Sha512(_)
+}
+
+/// Extract the 32-byte SHA-256 digest if `fp` is `.Sha256`.
+pub fn Fingerprint.sha256_bytes(fp: Fingerprint) -> Option<[u8; 32]> {
+    match fp {
+        .Sha256(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+/// Extract the 16-byte MD5 digest if `fp` is `.Md5`.
+pub fn Fingerprint.md5_bytes(fp: Fingerprint) -> Option<[u8; 16]> {
+    match fp {
+        .Md5(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+/// Extract the 64-byte SHA-512 digest if `fp` is `.Sha512`.
+pub fn Fingerprint.sha512_bytes(fp: Fingerprint) -> Option<[u8; 64]> {
+    match fp {
+        .Sha512(d) => .Some(d),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Constant-time comparison
+// ---------------------------------------------------------------------------
+
+/// Constant-time equality over two `Fingerprint` values using `std.crypto.ct_eq_fixed`.
+pub fn Fingerprint.ct_eq(a: Fingerprint, b: Fingerprint) -> bool {
+    match (a, b) {
+        (.Sha256(x), .Sha256(y)) => std.crypto.ct_eq_fixed(x, y),
+        (.Md5(x), .Md5(y)) => std.crypto.ct_eq_fixed(x, y),
+        (.Sha512(x), .Sha512(y)) => std.crypto.ct_eq_fixed(x, y),
+        _ => false,
+    }
+}
+
+impl std.Eq for Fingerprint {
+    fn eq(a: Fingerprint, b: Fingerprint) -> bool {
+        Fingerprint.ct_eq(a, b)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formatting (`SHA256:<b64>`, `MD5:aa:bb:...`, `SHA512:<b64>`) & Parsing
+// ---------------------------------------------------------------------------
+
+/// Format a 16-byte MD5 digest as `MD5:aa:bb:cc:...` into `out[0..51]` with zero heap allocations.
+/// Returns `51` (bytes written).
+pub fn format_md5_fingerprint_into(digest: [u8; 16], mut out: [u8]) -> u64 requires out.len() >= 51u64 {
+    out[0u64] = 77u8  // 'M'
+    out[1u64] = 68u8  // 'D'
+    out[2u64] = 53u8  // '5'
+    out[3u64] = 58u8  // ':'
+    let at: u64 = 4u64
+    for i in 0u64..16u64 {
+        if i > 0u64 {
+            out[at] = 58u8 // ':'
+            at += 1u64
+        }
+        let b: u64 = digest[i].to_u64()
+        out[at] = std.enc.hex_digit_lower(b >> 4u64)
+        out[at + 1u64] = std.enc.hex_digit_lower(b & 15u64)
+        at += 2u64
+    }
+    at
+}
+
+/// Format `fp` into its canonical OpenSSH string representation:
+/// - `SHA256:<43-char unpadded Base64>`
+/// - `MD5:aa:bb:cc:...:ff` (lowercase hex separated by colons)
+/// - `SHA512:<86-char unpadded Base64>`
+pub fn Fingerprint.to_str(fp: Fingerprint) -> str {
+    match fp {
+        .Sha256(digest) => {
+            let b64: str = std.enc.base64_str(digest, .StandardNoPad)
+            let out: str = "SHA256:"
+            out.push(b64)
+            out
+        }
+        .Md5(digest) => {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(51u64)
+            out.push_str("MD5:")
+            for i in 0u64..16u64 {
+                if i > 0u64 {
+                    out.push_byte(58u8) // ':'
+                }
+                let b: u64 = digest[i].to_u64()
+                out.push_byte(std.enc.hex_digit_lower(b >> 4u64))
+                out.push_byte(std.enc.hex_digit_lower(b & 15u64))
+            }
+            out.into_str_lossy()
+        }
+        .Sha512(digest) => {
+            let b64: str = std.enc.base64_str(digest, .StandardNoPad)
+            let out: str = "SHA512:"
+            out.push(b64)
+            out
+        }
+    }
+}
+
+/// Parse an OpenSSH fingerprint string (`SHA256:<b64>`, `MD5:aa:bb:...`, or `SHA512:<b64>`).
+///
+/// Enforces exact digest lengths, strict RFC 4648 unpadded Base64 for SHA-256/SHA-512,
+/// and exact 16-byte colon-separated hex pairs (case-insensitive) for MD5.
+pub fn Fingerprint.parse(s: str) -> Fingerprint fails { SshError } {
+    if s.starts_with("SHA256:") {
+        let b64_slice: view str = s[7u64..s.len()]
+        let b64_bytes: [u8] = b64_slice
+        if b64_bytes.len() != 43u64 {
+            fail SshError.InvalidFingerprint
+        }
+        let out: [u8; 32] = [0u8; 32]
+        let n: u64 = std.enc.base64_decode_into(b64_bytes, .StandardNoPad, mut out) catch {
+            std.Malformed { .. } => fail SshError.InvalidFingerprint
+        }
+        if n != 32u64 {
+            fail SshError.InvalidFingerprint
+        }
+        return .Sha256(out)
+    }
+    if s.starts_with("MD5:") {
+        let hex_slice: view str = s[4u64..s.len()]
+        let hb: [u8] = hex_slice
+        // 16 hex pairs + 15 colons = 47 bytes
+        if hb.len() != 47u64 {
+            fail SshError.InvalidFingerprint
+        }
+        let out: [u8; 16] = [0u8; 16]
+        for i in 0u64..16u64 {
+            let off: u64 = i * 3u64
+            let .Some(hi) = std.enc.hex_nibble(hb[off]) else {
+                fail SshError.InvalidFingerprint
+            }
+            let .Some(lo) = std.enc.hex_nibble(hb[off + 1u64]) else {
+                fail SshError.InvalidFingerprint
+            }
+            out[i] = (hi << 4u8) | lo
+            if i < 15u64 && hb[off + 2u64] != 58u8 {
+                fail SshError.InvalidFingerprint
+            }
+        }
+        return .Md5(out)
+    }
+    if s.starts_with("SHA512:") {
+        let b64_slice: view str = s[7u64..s.len()]
+        let b64_bytes: [u8] = b64_slice
+        if b64_bytes.len() != 86u64 {
+            fail SshError.InvalidFingerprint
+        }
+        let out: [u8; 64] = [0u8; 64]
+        let n: u64 = std.enc.base64_decode_into(b64_bytes, .StandardNoPad, mut out) catch {
+            std.Malformed { .. } => fail SshError.InvalidFingerprint
+        }
+        if n != 64u64 {
+            fail SshError.InvalidFingerprint
+        }
+        return .Sha512(out)
+    }
+    fail SshError.InvalidFingerprint
+}

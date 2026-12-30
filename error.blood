@@ -1,0 +1,107 @@
+/// Error types for SSH wire encoding, keys, certificates, fingerprints,
+/// `authorized_keys`, and `known_hosts`.
+namespace ssh_key
+
+/// Unified zero-allocation error type for all `ssh_key` parsing, validation, and encoding operations.
+@derive(Copy, Eq, Show)
+pub enum SshError {
+    /// Input ended before the expected number of bytes could be read.
+    UnexpectedEof,
+    /// Extra unconsumed bytes remained after decoding a complete structure.
+    TrailingData { pub remaining: u64 },
+    /// A wire length exceeded the configured anti-DoS limit or protocol maximum.
+    LengthOverflow { pub len: u64, pub max: u64 },
+    /// Invalid UTF-8 byte sequence encountered at offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// Invalid Base64 encoding encountered at offset `at`.
+    InvalidBase64 { pub at: u64 },
+    /// Strict boolean read encountered a byte other than `0` or `1`.
+    InvalidBool { pub value: u8 },
+    /// Invalid RFC 4251 §5 `mpint` encoding (negative value, redundant leading zero, or oversized).
+    InvalidMpintEncoding,
+    /// Invalid RFC 4251 §5 `name-list` (empty entry, non-ASCII, or control/whitespace byte).
+    InvalidNameList,
+    /// Unknown or malformed SSH algorithm identifier.
+    UnknownAlgorithm,
+    /// Outer text algorithm name did not match the algorithm encoded inside the wire blob.
+    AlgorithmMismatch,
+    /// Key material did not match the required fixed byte length for its algorithm.
+    InvalidKeyLength { pub expected: u64, pub found: u64 },
+    /// ECDSA public key was not a valid uncompressed SEC1 point (`0x04 || X || Y`) for its curve.
+    InvalidSec1Point,
+    /// Key component was invalid (e.g. zero RSA/DSA component, or mismatched public/private copy).
+    InvalidKeyComponent,
+    /// Fingerprint string had an unknown prefix, invalid length, or malformed hex/Base64 payload.
+    InvalidFingerprint,
+    /// Malformed PEM armor (`-----BEGIN OPENSSH PRIVATE KEY-----` / `-----END ...-----`).
+    InvalidPemFormat,
+    /// Private key binary payload did not start with `openssh-key-v1\0`.
+    InvalidPrivateKeyMagic,
+    /// OpenSSH private key contained an unsupported key count (only `num_keys == 1` is supported).
+    UnsupportedKeyCount { pub count: u32 },
+    /// Unknown or unsupported cipher name in OpenSSH private key.
+    UnknownCipher,
+    /// Unknown or unsupported KDF name in OpenSSH private key.
+    UnknownKdf,
+    /// Malformed or inconsistent KDF options (e.g. non-empty `none` options or out-of-range bcrypt rounds).
+    InvalidKdfOptions,
+    /// Private key `checkint1 != checkint2` (corrupted data or wrong decryption key).
+    CheckintMismatch,
+    /// Private key block had invalid alignment or non-deterministic padding (`1, 2, ..., k`).
+    InvalidPadding,
+    /// Operation requires an unencrypted private key, but the key is encrypted.
+    EncryptedKey,
+    /// Certificate type was neither `1` (`User`) nor `2` (`Host`).
+    InvalidCertType { pub value: u32 },
+    /// Certificate field violated `PROTOCOL.certkeys` (e.g. > 256 principals, CA is a cert, unsorted/duplicate options).
+    InvalidCertField,
+    /// Signature blob was malformed or did not match its declared algorithm.
+    InvalidSignature,
+    /// Signature cryptographic verification failed.
+    SignatureVerificationFailed,
+    /// Invalid OpenSSH single-line key or certificate format (`<algo> <base64> [comment]`).
+    InvalidOpenSshFormat,
+    /// Invalid `authorized_keys` line or option syntax (unclosed quote, illegal character, missing key).
+    InvalidAuthorizedKeysEntry,
+    /// Invalid `known_hosts` line, unknown `@marker`, or malformed field layout.
+    InvalidKnownHostsEntry,
+    /// Invalid `known_hosts` host pattern or malformed `|1|<salt>|<hash>` hashed hostname.
+    InvalidHostPattern,
+}
+
+/// Format an `SshError` as a human-readable diagnostic message.
+pub fn SshError.format(e: SshError) -> str {
+    match e {
+        .UnexpectedEof => "unexpected end of SSH input",
+        .TrailingData { remaining } => "trailing unconsumed bytes in SSH data (${remaining} remaining)",
+        .LengthOverflow { len, max } => "SSH length ${len} exceeds maximum allowed ${max}",
+        .InvalidUtf8 { at } => "invalid UTF-8 byte sequence at offset ${at}",
+        .InvalidBase64 { at } => "invalid Base64 encoding at offset ${at}",
+        .InvalidBool { value } => "invalid strict SSH boolean byte ${value} (expected 0 or 1)",
+        .InvalidMpintEncoding => "invalid RFC 4251 mpint encoding (negative or non-minimal leading zeros)",
+        .InvalidNameList => "invalid RFC 4251 ASCII name-list",
+        .UnknownAlgorithm => "unknown or invalid SSH algorithm identifier",
+        .AlgorithmMismatch => "outer OpenSSH algorithm identifier does not match wire key algorithm",
+        .InvalidKeyLength { expected, found } => "invalid SSH key length: expected ${expected} bytes, found ${found}",
+        .InvalidSec1Point => "invalid uncompressed SEC1 ECDSA point (expected 0x04 || X || Y with exact curve length)",
+        .InvalidKeyComponent => "invalid SSH key component (zero parameter or inconsistent keypair copy)",
+        .InvalidFingerprint => "invalid SSH key fingerprint format",
+        .InvalidPemFormat => "invalid OpenSSH private key PEM armor",
+        .InvalidPrivateKeyMagic => "invalid OpenSSH private key magic header (expected openssh-key-v1\\0)",
+        .UnsupportedKeyCount { count } => "unsupported OpenSSH private key count: ${count} (expected 1)",
+        .UnknownCipher => "unknown OpenSSH private key cipher",
+        .UnknownKdf => "unknown OpenSSH private key KDF",
+        .InvalidKdfOptions => "invalid OpenSSH private key KDF options",
+        .CheckintMismatch => "OpenSSH private key checkint mismatch",
+        .InvalidPadding => "invalid OpenSSH private key block alignment or padding bytes",
+        .EncryptedKey => "OpenSSH private key is encrypted",
+        .InvalidCertType { value } => "invalid OpenSSH certificate type ${value} (expected 1=User or 2=Host)",
+        .InvalidCertField => "invalid OpenSSH certificate field (principals limit, CA key, or unsorted options)",
+        .InvalidSignature => "invalid SSH signature blob",
+        .SignatureVerificationFailed => "SSH cryptographic signature verification failed",
+        .InvalidOpenSshFormat => "invalid OpenSSH single-line format (<algorithm> <base64> [comment])",
+        .InvalidAuthorizedKeysEntry => "invalid authorized_keys entry or option syntax",
+        .InvalidKnownHostsEntry => "invalid known_hosts entry or marker",
+        .InvalidHostPattern => "invalid known_hosts host pattern or hashed hostname",
+    }
+}

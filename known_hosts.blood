@@ -1,0 +1,434 @@
+/// OpenSSH `known_hosts` file parser, serializer, and host matcher (`sshd(8)` `SSH_KNOWN_HOSTS`).
+///
+/// Supports optional markers (`@cert-authority`, `@revoked`), comma-separated host patterns,
+/// `[host]:port` entries, `*` / `?` glob wildcards, `!pattern` negations, and OpenSSH hashed
+/// hostnames `|1|<salt_b64>|<hmac_sha1_b64>` with real constant-time HMAC-SHA1 verification
+/// via `std.crypto.hmac_sha1_verify`.
+namespace ssh_key
+
+/// Prefix identifying an OpenSSH HMAC-SHA1 hashed hostname (`SSH_KNOWN_HOSTS`).
+pub const KNOWN_HOSTS_HASH_PREFIX: str = "|1|"
+
+// ---------------------------------------------------------------------------
+// Marker — `@cert-authority` or `@revoked`
+// ---------------------------------------------------------------------------
+
+/// Optional host-key marker at the start of a `known_hosts` line.
+@derive(Copy, Eq, Show)
+pub enum Marker {
+    /// `@cert-authority`: key is a trusted CA public key for matching hosts.
+    CertAuthority,
+    /// `@revoked`: key is revoked and MUST be rejected regardless of other entries.
+    Revoked,
+}
+
+/// Parse `"@cert-authority"` or `"@revoked"`.
+pub fn Marker.parse(s: str) -> Marker fails { SshError } {
+    if s == "@cert-authority" { return .CertAuthority }
+    if s == "@revoked" { return .Revoked }
+    fail SshError.InvalidKnownHostsEntry
+}
+
+/// Format `m` as its OpenSSH marker string (`"@cert-authority"` or `"@revoked"`).
+@inline
+pub fn Marker.as_str(m: Marker) -> str {
+    match m {
+        .CertAuthority => "@cert-authority",
+        .Revoked => "@revoked",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-allocation iterative glob matcher (`*` and `?`, ASCII case-insensitive)
+// ---------------------------------------------------------------------------
+
+/// Lowercase an ASCII byte (`'A'..'Z'` -> `'a'..'z'`).
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Iterative zero-allocation O(n*m) wildcard glob matcher (`*` = 0+ bytes, `?` = 1 byte)
+/// with ASCII case-insensitive comparison matching OpenSSH `match_pattern_list`.
+pub fn glob_match(pattern: [u8], text: [u8]) -> bool {
+    let plen: u64 = pattern.len()
+    let tlen: u64 = text.len()
+    let pi: u64 = 0u64
+    let ti: u64 = 0u64
+    let has_star: bool = false
+    let star_pi: u64 = 0u64
+    let star_ti: u64 = 0u64
+
+    while ti < tlen {
+        if pi < plen && pattern[pi] == 42u8 {
+            // '*' wildcard: record backtrack point
+            has_star = true
+            star_pi = pi
+            star_ti = ti
+            pi += 1u64
+        } else if pi < plen && (pattern[pi] == 63u8 || ascii_lower_byte(pattern[pi]) == ascii_lower_byte(text[ti])) {
+            // '?' or matching literal byte
+            pi += 1u64
+            ti += 1u64
+        } else if has_star {
+            // Backtrack: let '*' consume one more byte of text
+            star_ti += 1u64
+            ti = star_ti
+            pi = star_pi + 1u64
+        } else {
+            return false
+        }
+    }
+
+    while pi < plen && pattern[pi] == 42u8 {
+        pi += 1u64
+    }
+    pi == plen
+}
+
+// ---------------------------------------------------------------------------
+// HostPatterns — plain pattern list OR HMAC-SHA1 hashed hostname `|1|salt|hash`
+// ---------------------------------------------------------------------------
+
+/// Host specifier for a `known_hosts` entry.
+@derive(Eq)
+pub enum HostPatterns {
+    /// Comma-separated host patterns (wildcards `*`/`?`, `[host]:port`, `!negation`).
+    Patterns(Vec<str>),
+    /// OpenSSH hashed hostname `|1|<base64(salt)>|<base64(HMAC-SHA1(salt, hostname))>`.
+    Hashed {
+        pub salt: Vec<u8>,
+        pub hash: [u8; 20],
+    },
+}
+
+/// Construct a hashed `HostPatterns.Hashed` entry for `hostname` using `salt` (typically 20 bytes)
+/// by computing `HMAC-SHA1(salt, hostname)`.
+pub fn HostPatterns.hash_hostname(hostname: str, salt: [u8]) -> HostPatterns {
+    let hb: [u8] = hostname
+    let tag: [u8; 20] = std.crypto.hmac_sha1(salt, hb)
+    let salt_vec: Vec<u8> = Vec.with_capacity<u8>(salt.len())
+    for i in 0u64..salt.len() {
+        salt_vec.push(salt[i])
+    }
+    .Hashed { salt: salt_vec, hash: tag }
+}
+
+/// Parse the host-patterns field of a `known_hosts` entry.
+pub fn HostPatterns.parse(s: str) -> HostPatterns fails { SshError } {
+    if s.is_empty() {
+        fail SshError.InvalidHostPattern
+    }
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+
+    // Hashed hostname: `|1|<salt_b64>|<hash_b64>`
+    if s.starts_with(KNOWN_HOSTS_HASH_PREFIX) {
+        let body: [u8] = bytes[3u64..n]
+        let sep: u64 = body.len()
+        let pipes: u64 = 0u64
+        for i in 0u64..body.len() {
+            if body[i] == 124u8 { // '|'
+                sep = i
+                pipes += 1u64
+            }
+        }
+        if pipes != 1u64 || sep == 0u64 || sep + 1u64 >= body.len() {
+            fail SshError.InvalidHostPattern
+        }
+        let salt_b64: [u8] = body[0u64..sep]
+        let hash_b64: [u8] = body[(sep + 1u64)..body.len()]
+        let salt: Vec<u8> = std.enc.base64_decode_vec(salt_b64, .Standard) catch {
+            std.Malformed { .. } => fail SshError.InvalidHostPattern
+        }
+        if salt.is_empty() {
+            fail SshError.InvalidHostPattern
+        }
+        let hash: [u8; 20] = [0u8; 20]
+        let hlen: u64 = std.enc.base64_decode_into(hash_b64, .Standard, mut hash) catch {
+            std.Malformed { .. } => fail SshError.InvalidHostPattern
+        }
+        if hlen != 20u64 {
+            fail SshError.InvalidHostPattern
+        }
+        return .Hashed { salt: salt, hash: hash }
+    }
+
+    // Reject unknown hash versions (`|2|...`)
+    if bytes[0u64] == 124u8 {
+        fail SshError.InvalidHostPattern
+    }
+
+    // Comma-separated pattern list
+    let pats: Vec<str> = Vec.new<str>()
+    let seg_start: u64 = 0u64
+    for i in 0u64..=n {
+        if i == n || bytes[i] == 44u8 {
+            if i == seg_start {
+                fail SshError.InvalidHostPattern
+            }
+            let pat: str = std.text.from_utf8_slice(bytes[seg_start..i]) catch {
+                std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+            }
+            // Reject negated empty pattern `!` or negated/embedded hashed hostname `!|1|...` / `|1|...`
+            if pat == "!" || pat.starts_with("!|") || pat.starts_with("|") {
+                fail SshError.InvalidHostPattern
+            }
+            pats.push(pat)
+            seg_start = i + 1u64
+        }
+    }
+    .Patterns(pats)
+}
+
+/// Serialize `hp` back to its OpenSSH `known_hosts` host field string.
+pub fn HostPatterns.to_str(hp: HostPatterns) -> str {
+    match hp {
+        .Patterns(pats) => {
+            let out: str = ""
+            for i in 0u64..pats.len() {
+                if i > 0u64 {
+                    out.push(",")
+                }
+                out.push(pats[i])
+            }
+            out
+        }
+        .Hashed { salt, hash } => {
+            let salt_b64: str = std.enc.base64_str(salt.view_of(), .Standard)
+            let hash_b64: str = std.enc.base64_str(hash, .Standard)
+            let out: str = "|1|"
+            out.push(salt_b64)
+            out.push("|")
+            out.push(hash_b64)
+            out
+        }
+    }
+}
+
+/// True if `hp` matches `hostname` (including `[host]:port` notation, `*`/`?` wildcards,
+/// `!pattern` negation where any negated match overrides positive matches, and constant-time
+/// HMAC-SHA1 verification for `|1|<salt>|<hash>` hashed hostnames).
+pub fn HostPatterns.matches_host(hp: HostPatterns, hostname: str) -> bool {
+    let target: [u8] = hostname
+    if target.len() == 0u64 {
+        return false
+    }
+    match hp {
+        .Hashed { salt, hash } => {
+            std.crypto.hmac_sha1_verify(salt.view_of(), target, hash)
+        }
+        .Patterns(pats) => {
+            let matched: bool = false
+            for pat in pats {
+                let pb: [u8] = pat
+                if pb.len() > 0u64 && pb[0u64] == 33u8 {
+                    // Negated pattern `!pattern`: overrides any positive match
+                    if glob_match(pb[1u64..pb.len()], target) {
+                        return false
+                    }
+                } else if glob_match(pb, target) {
+                    matched = true
+                }
+            }
+            matched
+        }
+    }
+}
+
+/// True if `hp` matches `host` on TCP `port` (uses bare `host` for port 22, `[host]:port` otherwise).
+pub fn HostPatterns.matches_host_port(hp: HostPatterns, host: str, port: u16) -> bool {
+    if port == 22u16 {
+        return hp.matches_host(host)
+    }
+    let formatted: str = "[${host}]:${port}"
+    hp.matches_host(formatted)
+}
+
+// ---------------------------------------------------------------------------
+// KnownHostEntry — single parsed line of `~/.ssh/known_hosts`
+// ---------------------------------------------------------------------------
+
+/// A single entry in an OpenSSH `known_hosts` file.
+@derive(Eq)
+pub struct KnownHostEntry {
+    /// Optional marker (`@cert-authority` or `@revoked`).
+    pub marker: Option<Marker>,
+    /// Host pattern list or HMAC-SHA1 hashed hostname.
+    pub host_patterns: HostPatterns,
+    /// Host (or CA) SSH public key.
+    pub public_key: PublicKey,
+}
+
+/// Construct a `KnownHostEntry`.
+pub fn KnownHostEntry.new(
+    marker: Option<Marker>,
+    move host_patterns: HostPatterns,
+    move public_key: PublicKey,
+) -> KnownHostEntry {
+    KnownHostEntry {
+        marker: marker,
+        host_patterns: host_patterns,
+        public_key: public_key,
+    }
+}
+
+/// Parse a single non-empty, non-comment `known_hosts` line:
+/// `[marker] <host-patterns> <algo> <base64> [comment]`
+/// Tolerates leading spaces/tabs and runs of spaces or tabs between fields.
+pub fn KnownHostEntry.parse(line: str) -> KnownHostEntry fails { SshError } {
+    let raw: [u8] = line
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+    let end: u64 = n
+
+    // Trim leading spaces/tabs and trailing CR/LF/spaces/tabs
+    while pos < end && (raw[pos] == 32u8 || raw[pos] == 9u8) {
+        pos += 1u64
+    }
+    while end > pos {
+        let c: u8 = raw[end - 1u64]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if pos >= end || raw[pos] == 35u8 {
+        fail SshError.InvalidKnownHostsEntry
+    }
+
+    // Read first whitespace-delimited token (either `@marker` or `<host-patterns>`)
+    let tok1_start: u64 = pos
+    while pos < end && raw[pos] != 32u8 && raw[pos] != 9u8 {
+        pos += 1u64
+    }
+    let tok1: str = std.text.from_utf8_slice(raw[tok1_start..pos]) catch {
+        std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+    }
+
+    let marker: Option<Marker> = .None
+    let hosts_str: str = ""
+    if tok1.starts_with("@") {
+        marker = .Some(Marker.parse(tok1)?)
+        // Skip whitespace before host-patterns
+        while pos < end && (raw[pos] == 32u8 || raw[pos] == 9u8) {
+            pos += 1u64
+        }
+        let tok2_start: u64 = pos
+        while pos < end && raw[pos] != 32u8 && raw[pos] != 9u8 {
+            pos += 1u64
+        }
+        if pos == tok2_start {
+            fail SshError.InvalidKnownHostsEntry
+        }
+        hosts_str = std.text.from_utf8_slice(raw[tok2_start..pos]) catch {
+            std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+        }
+    } else {
+        hosts_str = tok1
+    }
+
+    // Skip whitespace before `<algo> <base64> [comment]`
+    while pos < end && (raw[pos] == 32u8 || raw[pos] == 9u8) {
+        pos += 1u64
+    }
+    if pos >= end {
+        fail SshError.InvalidKnownHostsEntry
+    }
+    let key_str: str = std.text.from_utf8_slice(raw[pos..end]) catch {
+        std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+    }
+
+    let host_patterns: HostPatterns = HostPatterns.parse(hosts_str)?
+    let public_key: PublicKey = PublicKey.from_openssh(key_str)?
+
+    KnownHostEntry {
+        marker: marker,
+        host_patterns: host_patterns,
+        public_key: public_key,
+    }
+}
+
+/// Format `entry` as a canonical OpenSSH `known_hosts` line.
+pub fn KnownHostEntry.to_line(entry: KnownHostEntry) -> str fails { SshError } {
+    let out: str = ""
+    if entry.marker is .Some(m) {
+        out.push(m.as_str())
+        out.push(" ")
+    }
+    out.push(entry.host_patterns.to_str())
+    out.push(" ")
+    out.push(entry.public_key.to_openssh()?)
+    out
+}
+
+/// True if `entry` matches `hostname` (supports wildcards, `!negation`, `[host]:port`, and `|1|...` HMAC-SHA1).
+@inline
+pub fn KnownHostEntry.matches_host(entry: KnownHostEntry, hostname: str) -> bool {
+    entry.host_patterns.matches_host(hostname)
+}
+
+/// True if `entry` matches `host` on TCP `port` (bare `host` for port 22, `[host]:port` otherwise).
+@inline
+pub fn KnownHostEntry.matches_host_port(entry: KnownHostEntry, host: str, port: u16) -> bool {
+    entry.host_patterns.matches_host_port(host, port)
+}
+
+/// True if `entry` has the `@revoked` marker.
+@inline
+pub fn KnownHostEntry.is_revoked(entry: KnownHostEntry) -> bool {
+    entry.marker is .Some(.Revoked)
+}
+
+/// True if `entry` has the `@cert-authority` marker.
+@inline
+pub fn KnownHostEntry.is_cert_authority(entry: KnownHostEntry) -> bool {
+    entry.marker is .Some(.CertAuthority)
+}
+
+/// Parse an entire multi-line `known_hosts` file, ignoring blank lines and `#` comments.
+pub fn parse_known_hosts(input: str) -> Vec<KnownHostEntry> fails { SshError } {
+    let out: Vec<KnownHostEntry> = Vec.new<KnownHostEntry>()
+    let raw: [u8] = input
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && raw[pos] != 10u8 {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n && raw[pos] == 10u8 {
+            pos += 1u64
+        }
+        let s: u64 = line_start
+        let e: u64 = line_end
+        while s < e && (raw[s] == 32u8 || raw[s] == 9u8) {
+            s += 1u64
+        }
+        while e > s && (raw[e - 1u64] == 13u8 || raw[e - 1u64] == 32u8 || raw[e - 1u64] == 9u8) {
+            e -= 1u64
+        }
+        if s >= e || raw[s] == 35u8 {
+            continue
+        }
+        let line_str: str = std.text.from_utf8_slice(raw[s..e]) catch {
+            std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+        }
+        let entry: KnownHostEntry = KnownHostEntry.parse(line_str)?
+        out.push(move entry)
+    }
+    out
+}
+
+/// Serialize a slice of `KnownHostEntry` items into a multi-line `known_hosts` file string.
+pub fn format_known_hosts(entries: [KnownHostEntry]) -> str fails { SshError } {
+    let out: str = ""
+    for i in 0u64..entries.len() {
+        out.push(entries[i].to_line()?)
+        out.push("\n")
+    }
+    out
+}

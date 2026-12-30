@@ -1,0 +1,360 @@
+/// OpenSSH `authorized_keys` file parser and serializer (`sshd(8)` `AUTHORIZED_KEYS FILE FORMAT`).
+///
+/// Supports multi-line files ignoring blank lines and `#` comments, full option parsing for both
+/// boolean flags (`no-port-forwarding`, `no-X11-forwarding`, `no-agent-forwarding`, `no-pty`,
+/// `restrict`, `cert-authority`, etc.) and quoted `key="value"` options with `\"` / `\\` escapes
+/// and embedded spaces/commas (`command="..."`, `from="..."`, `environment="..."`, `principals="..."`).
+namespace ssh_key
+
+// ---------------------------------------------------------------------------
+// AuthKeyOption — boolean flag or quoted key="value" option
+// ---------------------------------------------------------------------------
+
+/// A single option attached to an `authorized_keys` entry.
+@derive(Eq, Show)
+pub enum AuthKeyOption {
+    /// Boolean flag option (e.g. `restrict`, `no-pty`, `no-X11-forwarding`, `cert-authority`).
+    Flag(str),
+    /// Quoted key-value option (e.g. `command="/usr/bin/date"`, `from="10.0.0.?,*.example.com"`).
+    /// `value` stores the unescaped string content (without surrounding quotes).
+    KeyValue {
+        pub key: str,
+        pub value: str,
+    },
+}
+
+/// ASCII case-insensitive equality for OpenSSH option keywords (`no-X11-forwarding` == `no-x11-forwarding`).
+priv fn ascii_eq_ignore_case(a: str, b: str) -> bool {
+    let ab: [u8] = a
+    let bb: [u8] = b
+    if ab.len() != bb.len() {
+        return false
+    }
+    for i in 0u64..ab.len() {
+        let ca: u8 = ab[i]
+        let cb: u8 = bb[i]
+        let la: u8 = if ca >= 65u8 && ca <= 90u8 { ca + 32u8 } else { ca }
+        let lb: u8 = if cb >= 65u8 && cb <= 90u8 { cb + 32u8 } else { cb }
+        if la != lb {
+            return false
+        }
+    }
+    true
+}
+
+/// True if `b` is a legal byte inside an unquoted `authorized_keys` option name.
+@inline
+priv fn is_valid_opt_name_byte(b: u8) -> bool {
+    if b < 0x21u8 || b > 0x7eu8 {
+        return false
+    }
+    // Disallow delimiters and quote/escape characters inside option names
+    b != 44u8 && b != 61u8 && b != 34u8 && b != 92u8
+}
+
+/// Return the option name (flag name or key name).
+pub fn AuthKeyOption.name(opt: AuthKeyOption) -> str {
+    match opt {
+        .Flag(name) => name.clone(),
+        .KeyValue { key, .. } => key.clone(),
+    }
+}
+
+/// Format an `AuthKeyOption` in OpenSSH `authorized_keys` syntax, escaping `\` and `"` inside values.
+pub fn AuthKeyOption.to_str(opt: AuthKeyOption) -> str {
+    match opt {
+        .Flag(name) => name.clone(),
+        .KeyValue { key, value } => {
+            let vb: [u8] = value
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(key.len() + vb.len() + 8u64)
+            out.push_str(key)
+            out.push_byte(61u8) // '='
+            out.push_byte(34u8) // '"'
+            for i in 0u64..vb.len() {
+                let c: u8 = vb[i]
+                if c == 34u8 || c == 92u8 {
+                    out.push_byte(92u8) // '\\'
+                }
+                out.push_byte(c)
+            }
+            out.push_byte(34u8) // '"'
+            out.into_str_lossy()
+        }
+    }
+}
+
+/// Parse an `authorized_keys` options prefix from `bytes[0..end]`, stopping at the first
+/// unquoted space (`' '`) or tab (`'\t'`). Returns `(options, next_index)` where `next_index`
+/// points at the whitespace separating options from the public key.
+priv fn parse_auth_options_prefix(bytes: [u8], end: u64) -> (Vec<AuthKeyOption>, u64) fails { SshError } {
+    let opts: Vec<AuthKeyOption> = Vec.new<AuthKeyOption>()
+    let pos: u64 = 0u64
+
+    while pos < end {
+        // Parse option name
+        let name_start: u64 = pos
+        while pos < end && is_valid_opt_name_byte(bytes[pos]) {
+            pos += 1u64
+        }
+        let name_end: u64 = pos
+        if name_end == name_start {
+            fail SshError.InvalidAuthorizedKeysEntry
+        }
+        let name: str = std.text.from_utf8_slice(bytes[name_start..name_end]) catch {
+            std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+        }
+
+        if pos >= end {
+            // Reached end of line with no public key following the options
+            fail SshError.InvalidAuthorizedKeysEntry
+        }
+
+        let delim: u8 = bytes[pos]
+        if delim == 61u8 {
+            // Key="Value"
+            pos += 1u64
+            if pos >= end || bytes[pos] != 34u8 {
+                fail SshError.InvalidAuthorizedKeysEntry
+            }
+            pos += 1u64 // consume opening '"'
+            let val_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            let closed: bool = false
+            while pos < end {
+                let c: u8 = bytes[pos]
+                if c == 34u8 {
+                    pos += 1u64 // consume closing '"'
+                    closed = true
+                    break
+                }
+                if c == 92u8 {
+                    // Escape sequence inside quotes: \" -> ", \\ -> \
+                    if pos + 1u64 >= end {
+                        fail SshError.InvalidAuthorizedKeysEntry
+                    }
+                    let next_c: u8 = bytes[pos + 1u64]
+                    if next_c == 34u8 || next_c == 92u8 {
+                        val_buf.push_byte(next_c)
+                    } else {
+                        val_buf.push_byte(92u8)
+                        val_buf.push_byte(next_c)
+                    }
+                    pos += 2u64
+                } else if c == 0u8 || c == 10u8 || c == 13u8 {
+                    fail SshError.InvalidAuthorizedKeysEntry
+                } else {
+                    val_buf.push_byte(c)
+                    pos += 1u64
+                }
+            }
+            if !closed {
+                fail SshError.InvalidAuthorizedKeysEntry
+            }
+            let val_str: str = val_buf.into_str() catch {
+                std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+            }
+            opts.push(.KeyValue { key: name, value: val_str })
+
+            if pos >= end {
+                fail SshError.InvalidAuthorizedKeysEntry
+            }
+            let after: u8 = bytes[pos]
+            if after == 44u8 {
+                // ',' -> another option MUST follow
+                pos += 1u64
+                if pos >= end || bytes[pos] == 32u8 || bytes[pos] == 9u8 {
+                    fail SshError.InvalidAuthorizedKeysEntry
+                }
+            } else if after == 32u8 || after == 9u8 {
+                return (opts, pos)
+            } else {
+                fail SshError.InvalidAuthorizedKeysEntry
+            }
+        } else if delim == 44u8 {
+            // Flag followed by ','
+            opts.push(.Flag(name))
+            pos += 1u64
+            if pos >= end || bytes[pos] == 32u8 || bytes[pos] == 9u8 {
+                fail SshError.InvalidAuthorizedKeysEntry
+            }
+        } else if delim == 32u8 || delim == 9u8 {
+            // Last flag followed by whitespace before keytype
+            opts.push(.Flag(name))
+            return (opts, pos)
+        } else {
+            fail SshError.InvalidAuthorizedKeysEntry
+        }
+    }
+
+    fail SshError.InvalidAuthorizedKeysEntry
+}
+
+// ---------------------------------------------------------------------------
+// AuthorizedKeyEntry — single parsed line of `~/.ssh/authorized_keys`
+// ---------------------------------------------------------------------------
+
+/// A single authorized key entry (`[options ]<keytype> <base64>[ <comment>]`).
+@derive(Eq)
+pub struct AuthorizedKeyEntry {
+    /// Parsed options preceding the public key (empty if none).
+    pub options: Vec<AuthKeyOption>,
+    /// Authorized SSH public key.
+    pub public_key: PublicKey,
+}
+
+/// Construct an `AuthorizedKeyEntry` from `options` and `public_key`.
+pub fn AuthorizedKeyEntry.new(move options: Vec<AuthKeyOption>, move public_key: PublicKey) -> AuthorizedKeyEntry {
+    AuthorizedKeyEntry { options: options, public_key: public_key }
+}
+
+/// Construct an `AuthorizedKeyEntry` with no options.
+pub fn AuthorizedKeyEntry.from_public_key(move public_key: PublicKey) -> AuthorizedKeyEntry {
+    AuthorizedKeyEntry { options: Vec.new<AuthKeyOption>(), public_key: public_key }
+}
+
+/// Parse a single non-empty, non-comment `authorized_keys` line.
+pub fn AuthorizedKeyEntry.parse(line: str) -> AuthorizedKeyEntry fails { SshError } {
+    let raw: [u8] = line
+    let start: u64 = 0u64
+    let end: u64 = raw.len()
+    // Trim leading spaces/tabs and trailing spaces/tabs/CR/LF
+    while start < end && (raw[start] == 32u8 || raw[start] == 9u8) {
+        start += 1u64
+    }
+    while end > start {
+        let c: u8 = raw[end - 1u64]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    if start >= end || raw[start] == 35u8 {
+        fail SshError.InvalidAuthorizedKeysEntry
+    }
+    let slice: [u8] = raw[start..end]
+    let trimmed: str = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+    }
+
+    // Fast path: try parsing directly as a bare OpenSSH public key (no options)
+    let bare: Result<PublicKey, SshError> = try PublicKey.from_openssh(trimmed)
+    if bare is .Ok(pk) {
+        return AuthorizedKeyEntry { options: Vec.new<AuthKeyOption>(), public_key: pk }
+    }
+
+    // Otherwise parse options prefix followed by whitespace and public key
+    let (opts, ws_pos) = parse_auth_options_prefix(slice, slice.len())?
+    let kpos: u64 = ws_pos
+    while kpos < slice.len() && (slice[kpos] == 32u8 || slice[kpos] == 9u8) {
+        kpos += 1u64
+    }
+    if kpos >= slice.len() {
+        fail SshError.InvalidAuthorizedKeysEntry
+    }
+    let key_str: str = std.text.from_utf8_slice(slice[kpos..slice.len()]) catch {
+        std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+    }
+    let pk: PublicKey = PublicKey.from_openssh(key_str)?
+    AuthorizedKeyEntry { options: opts, public_key: pk }
+}
+
+/// Format `entry` as a single `authorized_keys` line (`[options ]<keytype> <base64>[ <comment>]`).
+pub fn AuthorizedKeyEntry.to_line(entry: AuthorizedKeyEntry) -> str fails { SshError } {
+    let out: str = ""
+    let n: u64 = entry.options.len()
+    if n > 0u64 {
+        for i in 0u64..n {
+            if i > 0u64 {
+                out.push(",")
+            }
+            out.push(entry.options[i].to_str())
+        }
+        out.push(" ")
+    }
+    out.push(entry.public_key.to_openssh()?)
+    out
+}
+
+/// True if `entry` has a boolean flag matching `flag_name` (ASCII case-insensitive per `sshd(8)`).
+pub fn AuthorizedKeyEntry.has_flag(entry: AuthorizedKeyEntry, flag_name: str) -> bool {
+    for opt in entry.options {
+        if opt is .Flag(name) {
+            if ascii_eq_ignore_case(name, flag_name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Return the first value of a `key="value"` option matching `key_name` (ASCII case-insensitive).
+pub fn AuthorizedKeyEntry.get_option(entry: AuthorizedKeyEntry, key_name: str) -> Option<str> {
+    for opt in entry.options {
+        if opt is .KeyValue { key, value } {
+            if ascii_eq_ignore_case(key, key_name) {
+                return .Some(value.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Return all values of a repeatable `key="value"` option (e.g. multiple `environment="..."`).
+pub fn AuthorizedKeyEntry.get_options(entry: AuthorizedKeyEntry, key_name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for opt in entry.options {
+        if opt is .KeyValue { key, value } {
+            if ascii_eq_ignore_case(key, key_name) {
+                out.push(value.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Parse an entire multi-line `authorized_keys` file, ignoring blank lines and `#` comments.
+pub fn parse_authorized_keys(input: str) -> Vec<AuthorizedKeyEntry> fails { SshError } {
+    let out: Vec<AuthorizedKeyEntry> = Vec.new<AuthorizedKeyEntry>()
+    let raw: [u8] = input
+    let n: u64 = raw.len()
+    let pos: u64 = 0u64
+
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && raw[pos] != 10u8 {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n && raw[pos] == 10u8 {
+            pos += 1u64
+        }
+        // Trim leading spaces/tabs and trailing CR/spaces/tabs
+        let s: u64 = line_start
+        let e: u64 = line_end
+        while s < e && (raw[s] == 32u8 || raw[s] == 9u8) {
+            s += 1u64
+        }
+        while e > s && (raw[e - 1u64] == 13u8 || raw[e - 1u64] == 32u8 || raw[e - 1u64] == 9u8) {
+            e -= 1u64
+        }
+        if s >= e || raw[s] == 35u8 {
+            continue
+        }
+        let line_str: str = std.text.from_utf8_slice(raw[s..e]) catch {
+            std.Malformed { at } => fail SshError.InvalidUtf8 { at: at }
+        }
+        let entry: AuthorizedKeyEntry = AuthorizedKeyEntry.parse(line_str)?
+        out.push(move entry)
+    }
+    out
+}
+
+/// Serialize a slice of `AuthorizedKeyEntry` items into a multi-line `authorized_keys` file string.
+pub fn format_authorized_keys(entries: [AuthorizedKeyEntry]) -> str fails { SshError } {
+    let out: str = ""
+    for i in 0u64..entries.len() {
+        out.push(entries[i].to_line()?)
+        out.push("\n")
+    }
+    out
+}

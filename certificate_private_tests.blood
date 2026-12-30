@@ -1,0 +1,456 @@
+/// Conformance tests for OpenSSH Certificates (`PROTOCOL.certkeys`, real RFC 8032 Ed25519 CA
+/// signature verification, validity windows, principals, critical options/extensions) and
+/// OpenSSH Private Keys (`PROTOCOL.key`, PEM armor, unencrypted Ed25519/RSA/ECDSA/DSA/Opaque,
+/// PuTTYgen/padless edge cases, and encrypted AES-CTR/AES-GCM/ChaCha20-Poly1305 metadata).
+namespace ssh_key
+
+// Real upstream OpenSSH Certificate fixtures (`RustCrypto/SSH` @ 5c890923)
+priv const FIX_ED25519_CERT: str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIAYkJPGaYen7NK8MwZwWmNAyRaFNsc86AU9NObU2cM2uAAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAAAAAAAAAAAACAAAAB2VkMjU1MTkAAAAUAAAAEGhvc3QuZXhhbXBsZS5jb20AAAAAYkx3NwAAAAB8DuY3AAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAFMAAAALc3NoLWVkMjU1MTkAAABApVXBNiYPlPoa1BYH5G4NP9XtjTMZlm7HO5GdbLSvvAw5Vdob7Ka+23hB7isJKHYtzFGGSKXAqxp/Zi8REbCaAw== user@example.com"
+priv const FIX_ED25519_CERT_BADSIG: str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIAYkJPGaYen7NK8MwZwWmNAyRaFNsc86AU9NObU2cM2uAAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAAAAAAAAAAAACAAAAB2VkMjU1MTkAAAAUAAAAEGhvc3QuZXhhbXBsZS5vcmcAAAAAYkx3NwAAAAB8DuY3AAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAFMAAAALc3NoLWVkMjU1MTkAAABApVXBNiYPlPoa1BYH5G4NP9XtjTMZlm7HO5GdbLSvvAw5Vdob7Ka+23hB7isJKHYtzFGGSKXAqxp/Zi8REbCaAw== user@example.com"
+priv const FIX_ED25519_OPTIONS_CERT: str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIHE/uzFoGIYw2S7a4oeYx9C363gByZA7mMu5OVV+wsXRAAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAAAAAAAAAAAABAAAAB29wdGlvbnMAAAAJAAAABWFsaWNlAAAAAF4L4QAAAAAAcNvYgAAAAAAAAABSAAAAEWVtcHR5QGV4YW1wbGUuY29tAAAABAAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAQdGV4dEBleGFtcGxlLmNvbQAAAAsAAAAHZXhhbXBsZQAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAIOtr3TvWFpwNxWxvIuCqraRe9TPbAYihvOKx0jToEFVcAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEDPsnrHRcGRvrXM9eeTGNIEIvIoS5hAYZLnySmBsT3aR9k8K6tBIgBXxjLhsIkt1ujWM67I3VqIoG7d6qA9c/4M user@example.com"
+priv const FIX_ED25519_P256CA_CERT: str = "ssh-ed25519-cert-v01@openssh.com AAAAIHNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIE7x9ln6uZLLkfXM8iatrnAAuytVHeCznU8VlEgx7TvLAAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAAAAAAAAAAAABAAAAFGVkMjU1MTktd2l0aC1wMjU2LWNhAAAAAAAAAABiUZm7AAAAAPTaMrsAAAAAAAAAggAAABVwZXJtaXQtWDExLWZvcndhcmRpbmcAAAAAAAAAF3Blcm1pdC1hZ2VudC1mb3J3YXJkaW5nAAAAAAAAABZwZXJtaXQtcG9ydC1mb3J3YXJkaW5nAAAAAAAAAApwZXJtaXQtcHR5AAAAAAAAAA5wZXJtaXQtdXNlci1yYwAAAAAAAAAAAAAAaAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQR8H9hzDOU0V76NkkCY7DZIgw+SqoojY6xlb91FIfpjE+UR8YkbTp5ar44ULQatFaZqQlfz8FHYTooOL5G6gHBHAAAAZAAAABNlY2RzYS1zaGEyLW5pc3RwMjU2AAAASQAAACEA/0Cwxhkac5AeNYE958j8GgvmkIESDH1TE7QYIqxsFsIAAAAgTEw8WVjlz8AnvyaKGOUELMpyFFJagtD2JFAIAJvilrc= user@example.com"
+priv const FIX_RSA_4096_CERT: str = "ssh-rsa-cert-v01@openssh.com AAAAHHNzaC1yc2EtY2VydC12MDFAb3BlbnNzaC5jb20AAAAgN1C5LY0DdJp9w6/4w9zr8W1MrjF3Wl5kt8s3N5G8ZkIAAAADAQABAAACAQC0WRHtxuxefSJhpIxGq4ibGFgwYnESPm8C3JFM88A1JJLoprenklrd7VJ+VH3Ov/bQwZwLyRU5dRmfR/SWTtIPWs7tToJVayKKDB+/qoXmM5ui/0CU2U4rCdQ6PdaCJdC7yFgpPL8WexjWN06+eSIKYz1AAXbx9rRv1iasslK/KUqtsqzVliagI6jl7FPO2GhRZMcso6LsZGgSxuYf/Lp0D/FcBU8GkeOo1Sx5xEt8H8bJcErtCe4Blb8JxcW6EXO3sReb4z+zcR07gumPgFITZ6hDA8sSNuvo/AlWg0IKTeZSwHHVknWdQqDJ0uczE837caBxyTZllDNIGkBjCIIOFzuTT76HfYc/7CTTGk07uaNkUFXKN79xDiFOX8JQ1ZZMZvGOTwWjuT9CqgdTvQRORbRWwOYv3MH8re9ykw3Ip6lrPifY7s6hOaAKry/nkGPMt40m1TdiW98MTIpooE7W+WXu96ax2l2OJvxX8QR7l+LFlKnkIEEJd/ItF1G22UmOjkVwNASTwza/hlY+8DoVvEmwum/nMgH2TwQT3bTQzF9s9DOJkH4d8p4Mw4gEDjNx0EgUFA91ysCAeUMQQyIvuR8HXXa+VcvhOOO5mmBcVhxJ3qUOJTyDBsT0932Zb4mNtkxdigoVxu+iiwk0vwtvKwGVDYdyMP5EAQeEIP1t0wAAAAAAAAAAAAAAAQAAAANyc2EAAAAAAAAAAGJHkAUAAAAA9NApBQAAAAAAAACCAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcAAAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAACnBlcm1pdC1wdHkAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEB5WnlZ0Gu6EX+BUDsyV0Ty/7iLsZ39LEe1v1nWKuqteIbgEt2MFwoenLpCyn83uKXqtc8HkeV0UJ0kpTZM1NQG user@example.com"
+priv const FIX_ECDSA_P256_CERT: str = "ecdsa-sha2-nistp256-cert-v01@openssh.com AAAAKGVjZHNhLXNoYTItbmlzdHAyNTYtY2VydC12MDFAb3BlbnNzaC5jb20AAAAgZBJzVkJPUyTSRHpKR/MzGrek4PEGgKoSP0LhLueu15kAAAAIbmlzdHAyNTYAAABBBHwf2HMM5TRXvo2SQJjsNkiDD5KqiiNjrGVv3UUh+mMT5RHxiRtOnlqvjhQtBq0VpmpCV/PwUdhOig4vkbqAcEcAAAAAAAAAAAAAAAIAAAAOZWNkc2EtbmlzdHAyNTYAAAAUAAAAEGhvc3QuZXhhbXBsZS5jb20AAAAAYkowRgAAAAD00slGAAAAAAAAAAAAAAAAAAAAMwAAAAtzc2gtZWQyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAFMAAAALc3NoLWVkMjU1MTkAAABAMKGSXD1fMVh1N5fqBX20M7U9UPX06h0B+1jGV0soYNiORAUGGAQKWiOslk/xz7hhcnqwaDRG7+5eJTcPbnHqAA== user@example.com"
+priv const FIX_DSA_CERT: str = "ssh-dss-cert-v01@openssh.com AAAAHHNzaC1kc3MtY2VydC12MDFAb3BlbnNzaC5jb20AAAAgb6UUNOel9C6CnoLpzrqm3TmZRFmHbkxSmus9tQ35W4UAAACBANw9iSUO2UYhFMssjUgW46URqv8bBrDgHeF8HLBOWBvKuXF2Rx2J/XyhgX48SOLMuv0hcPaejlyLarabnF9F2V4dkpPpZSJ+7luHmxEjNxwhsdtg8UteXAWkeCzrQ6MvRJZHcDBjYh56KGvslbFnJsGLXlI4PQCyl6awNImwYGilAAAAFQCJGBU3hZf+QtP9Jh/nbfNlhFu7hwAAAIBHObOQioQVRm3HsVb7mOy3FVKhcLoLO3qoG9gTkd4KeuehtFAC3+rckiX7xSCnE/5BBKdL7VP9WRXac2Nlr9Pwl3e7zPut96wrCHt/TZX6vkfXKkbpUIj5zSqfvyNrWKaYJkfzwAQwrXNS1Hol676Ud/DDEn2oatdEhkS3beWHXAAAAIBgQqaz/YYTRMshzMzYcZ4lqgvgmA55y6v0h39e8HH2A5dwNS6sPUw2jyna+le0dceNRJifFld1J+WYM0vmquSr11DDavgEidOSaXwfMvPPPJqLmbzdtT16N+Gij9U9STQTHPQcQ3xnNNHgQAStzZJbhLOVbDDDo5BO7LMUALDfSAAAAAAAAAAAAAAAAQAAAANkc2EAAAAAAAAAAGJHj+AAAAAA9NAo4AAAAAAAAACCAAAAFXBlcm1pdC1YMTEtZm9yd2FyZGluZwAAAAAAAAAXcGVybWl0LWFnZW50LWZvcndhcmRpbmcAAAAAAAAAFnBlcm1pdC1wb3J0LWZvcndhcmRpbmcAAAAAAAAACnBlcm1pdC1wdHkAAAAAAAAADnBlcm1pdC11c2VyLXJjAAAAAAAAAAAAAAAzAAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAUwAAAAtzc2gtZWQyNTUxOQAAAEA9a5kGt2h1rvHnsvHgIHipT0Oa67mkc02hqFGoHiLOAZm7+CA4eo3pyDTJw8x3jZly3L5w9o1TzGvJ4msCtG0E user@example.com"
+priv const FIX_SK_ED25519_CERT: str = "sk-ssh-ed25519-cert-v01@openssh.com AAAAI3NrLXNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAAIG/VTdX1zj24l7+wPGYDN/QPXBDyBjGwUj7wTk1vgC9iAAAAICFo/k5LU8863u66YC9eUO2170QduohPURkQnbLa/dczAAAABHNzaDoAAAAAAAAAAAAAAAEAAAAKc2stZWQyNTUxOQAAAAAAAAAAYk3NxAAAAAD01mbEAAAAAAAAAIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtYWdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZGluZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmMAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAgsz6u836i33yqAQ3v3qNOJB9l8bUppPQ+0UMn9cVKq2IAAABTAAAAC3NzaC1lZDI1NTE5AAAAQFnv46uyvpzZFXBXGRkGEgp/HsMM4iYexEfU+rHJFi25s4RfVktxwJptE6QaUzm5TcZW9pyP8+DHkJp20QItuwg= user@example.com"
+priv const FIX_SK_ECDSA_CERT: str = "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com AAAAK3NrLWVjZHNhLXNoYTItbmlzdHAyNTYtY2VydC12MDFAb3BlbnNzaC5jb20AAAAguiTG3xznoyOCvoGoekia/u/JJZ51Hmy5fcHDBXA/atwAAAAIbmlzdHAyNTYAAABBBIELQJ2DgvaX1yQlKFokfWM2suuaCFI2qp0eJodHyg6O4ifxc3XpRKd1OS8dNYQtE/YjdXSrA+AOnMF5ns2Nkx4AAAAEc3NoOgAAAAAAAAAAAAAAAQAAABFzay1lY2RzYS1uaXN0cDI1NgAAAAAAAAAAYk3NggAAAAD01maCAAAAAAAAAIIAAAAVcGVybWl0LVgxMS1mb3J3YXJkaW5nAAAAAAAAABdwZXJtaXQtYWdlbnQtZm9yd2FyZGluZwAAAAAAAAAWcGVybWl0LXBvcnQtZm9yd2FyZGluZwAAAAAAAAAKcGVybWl0LXB0eQAAAAAAAAAOcGVybWl0LXVzZXItcmMAAAAAAAAAAAAAADMAAAALc3NoLWVkMjU1MTkAAAAgsz6u836i33yqAQ3v3qNOJB9l8bUppPQ+0UMn9cVKq2IAAABTAAAAC3NzaC1lZDI1NTE5AAAAQPv0I2T2ypcmZjff59v0lTUPllGxc+Cn5mACERgsHM9sSxsBq7WLiuzV+31JYh9B3CiavhI4Tl6CYGijdX1M4wo= user@example.com"
+
+// Real upstream OpenSSH Private Key fixtures (`RustCrypto/SSH` @ 5c890923)
+priv const FIX_ED25519_PRIV: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW\nQyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAJgAIAxdACAM\nXQAAAAtzc2gtZWQyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYg\nAAAEC2BsIi0QwW2uFscKTUUXNHLsYX4FxlaSDSblbAj7WR7bM+rvN+ot98qgEN796jTiQf\nZfG1KaT0PtFDJ/XFSqtiAAAAEHVzZXJAZXhhbXBsZS5jb20BAgMEBQ==\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_ED25519_64COLS: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\nc2gtZWQyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAA\nAJgAIAxdACAMXQAAAAtzc2gtZWQyNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2Xx\ntSmk9D7RQyf1xUqrYgAAAEC2BsIi0QwW2uFscKTUUXNHLsYX4FxlaSDSblbAj7WR\n7bM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAEHVzZXJAZXhhbXBs\nZS5jb20BAgMEBQ==\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_ECDSA_P256_PRIV: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS\n1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQR8H9hzDOU0V76NkkCY7DZIgw+Sqooj\nY6xlb91FIfpjE+UR8YkbTp5ar44ULQatFaZqQlfz8FHYTooOL5G6gHBHAAAAsB8RBhUfEQ\nYVAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHwf2HMM5TRXvo2S\nQJjsNkiDD5KqiiNjrGVv3UUh+mMT5RHxiRtOnlqvjhQtBq0VpmpCV/PwUdhOig4vkbqAcE\ncAAAAhAMp4pkd0v643EjIkk38DmJYBiXB6ygqGRc60NZxCO6B5AAAAEHVzZXJAZXhhbXBs\nZS5jb20BAgMEBQYH\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_ECDSA_P256_SHORT: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS\n1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQSE3hgowl7Stx5bXtynenFwiU2ltfsH\n2hs5E7ZCmTnDf6MuGBrSnoFSDmk/nmGGuafKJJjLpJtUmjDiU8Pb65CIAAAAsCogP8MqID\n/DAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBITeGCjCXtK3Hlte\n3Kd6cXCJTaW1+wfaGzkTtkKZOcN/oy4YGtKegVIOaT+eYYa5p8okmMukm1SaMOJTw9vrkI\ngAAAAfaartMC+EIVQ//6e17stvF6K/cqst9TtUiuq55C2RBgAAABhvcGVud2FyZC10ZXN0\nLXAyNTYtc2hvcnQB\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_ECDSA_P384_PRIV: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAiAAAABNlY2RzYS\n1zaGEyLW5pc3RwMzg0AAAACG5pc3RwMzg0AAAAYQQuboLcVAfxBKERF8fAWxmTw86z2yX6\n5ouhaVAqT/k5XZrTa1Q+gBT/FdcI4h8J9YWqbfrVdbeblDQYuGGY2bzZsH//k5mxXUPTTv\nrrLla3szz/iAskKz4LWK+Wx1hB7EEAAADY/9Gv3P/Rr9wAAAATZWNkc2Etc2hhMi1uaXN0\ncDM4NAAAAAhuaXN0cDM4NAAAAGEELm6C3FQH8QShERfHwFsZk8POs9sl+uaLoWlQKk/5OV\n2a02tUPoAU/xXXCOIfCfWFqm361XW3m5Q0GLhhmNm82bB//5OZsV1D00766y5Wt7M8/4gL\nJCs+C1ivlsdYQexBAAAAMAN32ekyiyklGWl3Mgor/gE4AYl/oCh4SK+Be9x/QA6IAf0PnA\nV9EGkUs4nLFW9gCwAAABB1c2VyQGV4YW1wbGUuY29t\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_ECDSA_P521_PRIV: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAArAAAABNlY2RzYS\n1zaGEyLW5pc3RwNTIxAAAACG5pc3RwNTIxAAAAhQQBYTaTTxkrI9lh+/RMgYQWYALOosfR\niyCtAY0EbvBo0+glD9Tp8XymaTqFVMMmmm2fV2Ki+aLLh5fUsgHeQh09zFgBA8uUeoWLt3\ng9+GP4KVHZb5Gnkl1+K6rSbkfj8vpbB8gnKEikQjt1DXrSuLaS1m3eyuxThQhrH9G2gsop\nHIjWN2IAAAEQn8R7O5/EezsAAAATZWNkc2Etc2hhMi1uaXN0cDUyMQAAAAhuaXN0cDUyMQ\nAAAIUEAWE2k08ZKyPZYfv0TIGEFmACzqLH0YsgrQGNBG7waNPoJQ/U6fF8pmk6hVTDJppt\nn1diovmiy4eX1LIB3kIdPcxYAQPLlHqFi7d4Pfhj+ClR2W+Rp5Jdfiuq0m5H4/L6WwfIJy\nhIpEI7dQ160ri2ktZt3srsU4UIax/RtoLKKRyI1jdiAAAAQgHskF8qt6kWnxYfCeVn/Ksi\nW75idnJ6XyckU1wrZj162OMlJ9f1mYqZIkDLuQzsPtZ/6QK87ViL65csdxbgknzaggAAAB\nB1c2VyQGV4YW1wbGUuY29tAQI=\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_RSA_3072_PRIV: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABlwAAAAdzc2gtcn\nNhAAAAAwEAAQAAAYEApo5HjJvJNyZDa39enm+aRuG3O+wejLd1TeLGpbbEVfLwEqclmvz5\nQYHWnpXTmjSeTStIKlNysolDcx23XHPOe9nuyFAQyUv65WlgEYki+GqLNlWzV9JOemec2K\nfZv26uZvf5pW/j0JDQYyIYpoKWDYqtk8AYmHgOrS2+/XD7RwNHF+QS5P2uaFKS7IkeJCP3\n/kPfL1QymrCl11YeWC5C6G667gwenq9gPXznCFBdDuCQkS4fw3NetYBN30K2EzEHp26aWc\n38a2X0PGMCz7yo56pvl0V/qW07Wibo9BIE0s1CvhGcaEsPAjcImaca48HnEzFUPMP7K0Jo\neAARrk6pNMD/B3CO4YPn6Qb+5Ino4eV/znocbfj7rvObvRlV29WtGr/74Sb1AgXLiErwgP\n89cFSdMXS4W9f2Ykw3U88jW2UNDkIo8yvntUpZDYaft3hlWbt6TWb506acCF798IOpFdR6\nHZFhoIdWsmOwbnOdmfKJA2KryWreQszo+TmkDa/5AAAFiD9lruM/Za7jAAAAB3NzaC1yc2\nEAAAGBAKaOR4ybyTcmQ2t/Xp5vmkbhtzvsHoy3dU3ixqW2xFXy8BKnJZr8+UGB1p6V05o0\nnk0rSCpTcrKJQ3Mdt1xzznvZ7shQEMlL+uVpYBGJIvhqizZVs1fSTnpnnNin2b9urmb3+a\nVv49CQ0GMiGKaClg2KrZPAGJh4Dq0tvv1w+0cDRxfkEuT9rmhSkuyJHiQj9/5D3y9UMpqw\npddWHlguQuhuuu4MHp6vYD185whQXQ7gkJEuH8NzXrWATd9CthMxB6dumlnN/Gtl9DxjAs\n+8qOeqb5dFf6ltO1om6PQSBNLNQr4RnGhLDwI3CJmnGuPB5xMxVDzD+ytCaHgAEa5OqTTA\n/wdwjuGD5+kG/uSJ6OHlf856HG34+67zm70ZVdvVrRq/++Em9QIFy4hK8ID/PXBUnTF0uF\nvX9mJMN1PPI1tlDQ5CKPMr57VKWQ2Gn7d4ZVm7ek1m+dOmnAhe/fCDqRXUeh2RYaCHVrJj\nsG5znZnyiQNiq8lq3kLM6Pk5pA2v+QAAAAMBAAEAAAGAa2MLEMaVCsDZ8WJzEDYmw5LewH\nzyCYpz0J7ps4jOuBfl4DDy1yZKU4kyZpd1klRgyKKiad/Z8PD9kyhSxAJK3KHcCj1NRWx+\nvRGfBk9kQ8T2Mzc4ZeRMAzHw9+PpSjtDqVIzHQ6yVRQ5t+ERAbLqqpqCZeQSN6QY2mHHZc\nNF0Dh1yxqbcBd8Lvkmj+msjGLAj6kVKn/gDMrecqOs9vAE5bYXQkqAJ5ItvBdfIoYmKeRy\ncZjKlAs7wkySaOOrX15ZZbg4fhRwZ5s+poCWX4FZPLFBMQ1MQVaeJbN2otxO2S+RSbdelw\n6CJHMJRswg81H4EVsbv8uzj2vQbGIEcrdtZB01gCre8VIgq5sqV+NZGP4n4TgRnMpWqYzP\nPA/Gg6GfJyGodm7N2cV2d2YmVvPT4FMl8/s3MmYj277GOz2YSDCy3Se+u2vS7VNF3/8Y3x\ngGrevO2phFgElokwaBrD5SMTjFIWyxNZl+PhQ6eBasw9h0HqzsfhX1PaDwgQaRcI2dAAAA\nwFRAWqZjrp4IADWnEAL0w1HX0ALDUgByXm3A/22QGjBLEDouoBZQeZbTGTWLW+pP60CY9T\nBSjxK5jFDH3fyF/Er5JXuvmqcjXN9GdzSbd+UqQKXi9EEi0YzkCUGRTpkWnEi3CImNKYaW\nVmB7fi62NUHgu9Vo5Pd0vsMTfQKlkcjHey4Yjdb3Lu9c/xknzeVzpMoNQ8K2xqlXIURRIu\nHPaqXwW2XLnIYST595+inwXj8G87g+3KmUH1cWUOD7RoquTAAAAMEA0R564khkDTsgKTaR\niGVEzf4HeamqtWyPlia/HmZIv9mIvbCsfRGnPjQFYzbUrTkA/3GE7kBLhLrrEaKjAvmC2U\n7vt1cDDsbXfZEV6u+Aq1dJoPW1kLKZ/96U+ZMN7bqyrzMwlbCKUEubMPERLc5R837QDQQz\nQ9Qg0uL7iL1/iBt8iZDki5P9HShPzIwcB/vvwE0CklsvFZqan1Zwc+HJT9xuRy9IljvhbF\nxUU4Vq0r95FuQsNudaUBiRDY2tA41zAAAAwQDL5Q5+zfXiyG52ypS+iwwFsJBB0rzd7rRn\nLnEg6syDgOXWt3yFWDxQj47o1VfKvLbfroxyOF8PaTRevBWl3+yUnAdw0C15Rd01klYtpz\niGYuBTxUVNJpDeKmPMVV4aAQ4toK4wfRwR+FKpx1aOAvk9SbKo+Se3mUOykgytMhqiCEEJ\n0TbQhcHQXDn0w2z4n9w8ZqdV5j9EbhYwKxNZlADwqDMhoua5FT3wLwPeMY6gkDkoKFPyAR\n4JBdEVdmfK8eMAAAAQdXNlckBleGFtcGxlLmNvbQECAw==\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_DSA_1024_PRIV: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABsQAAAAdzc2gtZH\nNzAAAAgQDcPYklDtlGIRTLLI1IFuOlEar/Gwaw4B3hfBywTlgbyrlxdkcdif18oYF+PEji\nzLr9IXD2no5ci2q2m5xfRdleHZKT6WUifu5bh5sRIzccIbHbYPFLXlwFpHgs60OjL0SWR3\nAwY2Ieeihr7JWxZybBi15SOD0AspemsDSJsGBopQAAABUAiRgVN4WX/kLT/SYf523zZYRb\nu4cAAACARzmzkIqEFUZtx7FW+5jstxVSoXC6Czt6qBvYE5HeCnrnobRQAt/q3JIl+8Ugpx\nP+QQSnS+1T/VkV2nNjZa/T8Jd3u8z7rfesKwh7f02V+r5H1ypG6VCI+c0qn78ja1immCZH\n88AEMK1zUtR6Jeu+lHfwwxJ9qGrXRIZEt23lh1wAAACAYEKms/2GE0TLIczM2HGeJaoL4J\ngOecur9Id/XvBx9gOXcDUurD1MNo8p2vpXtHXHjUSYnxZXdSflmDNL5qrkq9dQw2r4BInT\nkml8HzLzzzyai5m83bU9ejfhoo/VPUk0Exz0HEN8ZzTR4EAErc2SW4SzlWwww6OQTuyzFA\nCw30gAAAHo9I0p/vSNKf4AAAAHc3NoLWRzcwAAAIEA3D2JJQ7ZRiEUyyyNSBbjpRGq/xsG\nsOAd4XwcsE5YG8q5cXZHHYn9fKGBfjxI4sy6/SFw9p6OXItqtpucX0XZXh2Sk+llIn7uW4\nebESM3HCGx22DxS15cBaR4LOtDoy9ElkdwMGNiHnooa+yVsWcmwYteUjg9ALKXprA0ibBg\naKUAAAAVAIkYFTeFl/5C0/0mH+dt82WEW7uHAAAAgEc5s5CKhBVGbcexVvuY7LcVUqFwug\ns7eqgb2BOR3gp656G0UALf6tySJfvFIKcT/kEEp0vtU/1ZFdpzY2Wv0/CXd7vM+633rCsI\ne39Nlfq+R9cqRulQiPnNKp+/I2tYppgmR/PABDCtc1LUeiXrvpR38MMSfahq10SGRLdt5Y\ndcAAAAgGBCprP9hhNEyyHMzNhxniWqC+CYDnnLq/SHf17wcfYDl3A1Lqw9TDaPKdr6V7R1\nx41EmJ8WV3Un5ZgzS+aq5KvXUMNq+ASJ05JpfB8y8888mouZvN21PXo34aKP1T1JNBMc9B\nxDfGc00eBABK3NkluEs5VsMMOjkE7ssxQAsN9IAAAAFAw3esRJ53DYmjVXdDy9BQOWEUti\nAAAAEHVzZXJAZXhhbXBsZS5jb20BAgM=\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_OPAQUE_PRIV: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAOAAAABBuYW1lQG\nV4YW1wbGUuY29tAAAAIIiPJO4Xrf7QCR5n5IX7mETP7WByysHQY5DkAF9QFbRPAAAAgH7Q\nMVF+0DFRAAAAEG5hbWVAZXhhbXBsZS5jb20AAAAgiI8k7het/tAJHmfkhfuYRM/tYHLKwd\nBjkOQAX1AVtE8AAAAgmGyVO0te+zKF/yB8HKXuOaWQR7xIj7w7HvA278dXXHUAAAATY29t\nbWVudEBleGFtcGxlLmNvbQECAwQF\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_PADLESS_WONDER: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAaAAAABNlY2RzYS\n1zaGEyLW5pc3RwMjU2AAAACG5pc3RwMjU2AAAAQQRx3l5o/ZI7bNGXguxVI/VmDd/SIwUo\nnlZHbHSmwBSeHPT7RisjBbiXnS829RrZ2o+Ix34GFtLN7z+SBHViPRVuAAAAmOCDDMLggw\nzCAAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHHeXmj9kjts0ZeC\n7FUj9WYN39IjBSieVkdsdKbAFJ4c9PtGKyMFuJedLzb1Gtnaj4jHfgYW0s3vP5IEdWI9FW\n4AAAAgNEF96jnfIuhkq4ECZqNPe98Fv1SFb5evUQAq3/MtkKEAAAAA\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_PUTTYGEN_OVERPADDED: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtz\nc2gtZWQyNTUxOQAAACA+af4QkC9p+OQHgC8EQ1xT+4Ykkf0SYPmEF85tb57WMwAA\nALBRB2JGUQdiRgAAAAtzc2gtZWQyNTUxOQAAACA+af4QkC9p+OQHgC8EQ1xT+4Yk\nkf0SYPmEF85tb57WMwAAAEBGxdSjfrbFQ17/N6WcP1EmN6ymf3qRR3NGSGh6zCtm\nJD5p/hCQL2n45AeALwRDXFP7hiSR/RJg+YQXzm1vntYzAAAAHWVkZHNhLWtleS0y\nMDI0MTIyN2ExMjM0NTY3ODkwAQIDBAUGBwgJCgsMDQ4PEA==\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_ENC_AES256_CTR: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAACmFlczI1Ni1jdHIAAAAGYmNyeXB0AAAAGAAAABBKH96ujW\numB6/WnTNPjTeaAAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN\n796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAoFzvbvyFMhAiwBOXF0mhUUacPUCMZXivG2up2c\nhEnAw1b6BLRPyWbY5cC2n9ggD4ivJ1zSts6sBgjyiXQAReyrP35myYvT/OIB/NpwZM/xIJ\nN7MHSUzlkX4adBrga3f7GS4uv4ChOoxC4XsE5HsxtGsq1X8jzqLlZTmOcxkcEneYQexrUc\nbQP0o+gL5aKK8cQgiIlXeDbRjqhc4+h4EF6lY=\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_ENC_AES256_GCM: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAAFmFlczI1Ni1nY21Ab3BlbnNzaC5jb20AAAAGYmNyeXB0AA\nAAGAAAABARvcEz72RkQRWxdpF+R8uvAAAAEAAAAAEAAAAzAAAAC3NzaC1lZDI1NTE5AAAA\nILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqtiAAAAoIJQm81qpEdHOG7cGK5d27\nFAelmbS6xxp7YaqYnD+9agVk6KsbAM8SMDF6AEiVaxoVPX/+HRV1HwA5BRpWijXmC6meyV\n604UAY1ubJKemubnSrNSa4slV/r6wLut1vqFD8ro6nobT+wCgUrwDsL7ZI/9i6nQYXFdDS\nvKbSu+2Nwh3B78JQoZXyetXQy3fOZKqrvy/6BFRDsOTKckfRCiAaTcNzfq+DH3OG5x+brH\nYl4J\n-----END OPENSSH PRIVATE KEY-----\n"
+priv const FIX_ENC_CHACHA20: str = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAAHWNoYWNoYTIwLXBvbHkxMzA1QG9wZW5zc2guY29tAAAABm\nJjcnlwdAAAABgAAAAQ9lHKPvsVkE0FwhalBB6omgAAABAAAAABAAAAMwAAAAtzc2gtZWQy\nNTUxOQAAACCzPq7zfqLffKoBDe/eo04kH2XxtSmk9D7RQyf1xUqrYgAAAJiRvYDd00XU/W\nBkZ93ZW52HNwvM2m3z/MHuqD8q/tk16rKKtBNOc95wo4gyRzkdGYhKnF1RFCJYcdvlw6zo\nkctfmmhQ6W54G6u9Eh9bIJtHt3l4FQgzriuIsBTUKZIlvvk6Fo5ItNPHM00r2ehuX81lcZ\nQHMaims6Blw8Esl6G3NYCAa2NKyqlmM5LIfkga/Ymydvrbc7EQmN2hbii0c0aMUdYQclyk\nF4o=\n-----END OPENSSH PRIVATE KEY-----\n"
+
+// ---------------------------------------------------------------------------
+// Certificate tests
+// ---------------------------------------------------------------------------
+
+test "decode Ed25519 host certificate, verify RFC 8032 Ed25519 CA signature, validity & principals" {
+    let cert: Certificate = Certificate.from_openssh(FIX_ED25519_CERT)?
+    assert cert.algorithm == .Ed25519
+    assert cert.cert_type == .Host
+    assert cert.serial == 0u64
+    assert cert.key_id == "ed25519"
+    assert cert.comment == "user@example.com"
+    assert cert.valid_principals.len() == 1u64
+    assert cert.valid_principals[0u64] == "host.example.com"
+    assert cert.is_valid_principal("host.example.com")
+    assert !cert.is_valid_principal("other.example.com")
+    assert cert.critical_options.is_empty()
+    assert cert.extensions.is_empty()
+    assert cert.ca_fingerprint_sha256()?.to_str() == "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ"
+    assert cert.subject_fingerprint_sha256()?.to_str() == "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ"
+
+    // Validity window checks: valid_after <= ts < valid_before
+    assert !cert.is_valid_at(cert.valid_after - 1u64)
+    assert cert.is_valid_at(cert.valid_after)
+    assert cert.is_valid_at(1750000000u64)
+    assert cert.is_valid_at(cert.valid_before - 1u64)
+    assert !cert.is_valid_at(cert.valid_before)
+
+    // Real cryptographic Ed25519 CA verification over cert.signed_data()!
+    cert.verify_ed25519()?
+
+    // Exact OpenSSH & wire roundtrip (wire omits out-of-band text comment)
+    assert cert.to_openssh()? == FIX_ED25519_CERT
+    let wire: Vec<u8> = cert.to_bytes()?
+    let from_wire: Certificate = Certificate.from_bytes(wire.view_of())?
+    assert from_wire.comment == ""
+    assert from_wire.to_bytes()? == wire
+    assert from_wire.public_key == cert.public_key
+    assert from_wire.signature_key == cert.signature_key
+    assert from_wire.signature == cert.signature
+    from_wire.verify_ed25519()?
+}
+
+test "bad-signature Ed25519 certificate fails verify_ed25519" {
+    let bad: Certificate = Certificate.from_openssh(FIX_ED25519_CERT_BADSIG)?
+    assert bad.valid_principals[0u64] == "host.example.org"
+    assert (try bad.verify_ed25519()) is .Err(.SignatureVerificationFailed)
+}
+
+test "certificate with critical options and extensions preserves exact TBS and decodes nested strings" {
+    let cert: Certificate = Certificate.from_openssh(FIX_ED25519_OPTIONS_CERT)?
+    assert cert.cert_type == .User
+    assert cert.key_id == "options"
+    assert cert.valid_principals.len() == 1u64 && cert.valid_principals[0u64] == "alice"
+    assert cert.critical_options.is_empty()
+    assert cert.extensions.len() == 3u64
+    assert cert.get_extension("empty@example.com") == .Some("")
+    assert cert.get_extension("permit-pty") == .Some("")
+    assert cert.get_extension("text@example.com") == .Some("example")
+    assert cert.has_extension("permit-pty")
+    assert !cert.has_extension("nonexistent")
+
+    // Exact TBS bytes preserved -> Ed25519 CA signature verifies & OpenSSH string roundtrips identically!
+    cert.verify_ed25519()?
+    assert cert.to_openssh()? == FIX_ED25519_OPTIONS_CERT
+}
+
+test "decode RSA-4096, ECDSA-P256, DSA-1024, SK-Ed25519, SK-ECDSA-P256, and P-256-CA certificates" {
+    let rsa_c: Certificate = Certificate.from_openssh(FIX_RSA_4096_CERT)?
+    assert rsa_c.algorithm == Algorithm.rsa()
+    assert rsa_c.cert_type == .User
+    assert rsa_c.key_id == "rsa"
+    assert rsa_c.valid_principals.is_empty()
+    // Empty principals = wildcard per PROTOCOL.certkeys
+    assert rsa_c.is_valid_principal("any-user")
+    assert !rsa_c.has_explicit_principal("any-user")
+    assert rsa_c.extensions.len() == 5u64
+    assert rsa_c.has_extension("permit-pty")
+    assert rsa_c.has_extension("permit-X11-forwarding")
+    rsa_c.verify_ed25519()?
+    assert rsa_c.to_openssh()? == FIX_RSA_4096_CERT
+
+    let ec_c: Certificate = Certificate.from_openssh(FIX_ECDSA_P256_CERT)?
+    assert ec_c.algorithm == Algorithm.ecdsa_p256()
+    assert ec_c.cert_type == .Host
+    assert ec_c.key_id == "ecdsa-nistp256"
+    ec_c.verify_ed25519()?
+    assert ec_c.to_openssh()? == FIX_ECDSA_P256_CERT
+
+    let dsa_c: Certificate = Certificate.from_openssh(FIX_DSA_CERT)?
+    assert dsa_c.algorithm == .Dsa
+    assert dsa_c.cert_type == .User
+    dsa_c.verify_ed25519()?
+    assert dsa_c.to_openssh()? == FIX_DSA_CERT
+
+    let sk_ed_c: Certificate = Certificate.from_openssh(FIX_SK_ED25519_CERT)?
+    assert sk_ed_c.algorithm == .SkEd25519
+    sk_ed_c.verify_ed25519()?
+    assert sk_ed_c.to_openssh()? == FIX_SK_ED25519_CERT
+
+    let sk_ec_c: Certificate = Certificate.from_openssh(FIX_SK_ECDSA_CERT)?
+    assert sk_ec_c.algorithm == .SkEcdsaSha2NistP256
+    sk_ec_c.verify_ed25519()?
+    assert sk_ec_c.to_openssh()? == FIX_SK_ECDSA_CERT
+
+    // Certificate signed by ECDSA P-256 CA
+    let p256_ca: Certificate = Certificate.from_openssh(FIX_ED25519_P256CA_CERT)?
+    assert p256_ca.signature.algorithm == Algorithm.ecdsa_p256()
+    assert p256_ca.ca_fingerprint_sha256()?.to_str() == "SHA256:JQ6FV0rf7qqJHZqIj4zNH8eV0oB8KLKh9Pph3FTD98g"
+    assert p256_ca.to_openssh()? == FIX_ED25519_P256CA_CERT
+}
+
+test "build, sign_ed25519, roundtrip, and enforce critical option ordering on new certificate" {
+    let ca_priv: PrivateKey = PrivateKey.from_openssh(FIX_ED25519_PRIV)?
+    let .Ed25519(ca_kp) = ca_priv.key_data else { assert false; return }
+
+    let principals: Vec<str> = Vec.new<str>()
+    principals.push("alice")
+    principals.push("deploy")
+
+    let crit: Vec<(str, str)> = Vec.new<(str, str)>()
+    crit.push(("force-command", "/usr/bin/rsync --server"))
+    crit.push(("source-address", "192.0.2.0/24"))
+
+    let exts: Vec<(str, str)> = Vec.new<(str, str)>()
+    exts.push(("permit-agent-forwarding", ""))
+    exts.push(("permit-pty", ""))
+
+    let cert: Certificate = Certificate.sign_ed25519(
+        [0x11u8; 32],
+        .Ed25519(ca_kp.public),
+        42u64,
+        .User,
+        "alice-2026",
+        move principals,
+        1700000000u64,
+        1800000000u64,
+        move crit,
+        move exts,
+        ca_kp.private_seed,
+        "alice@corp",
+    )?
+    cert.verify_ed25519()?
+    let txt: str = cert.to_openssh()?
+    let reparsed: Certificate = Certificate.from_openssh(txt)?
+    assert reparsed == cert
+    assert reparsed.get_critical_option("force-command") == .Some("/usr/bin/rsync --server")
+    assert reparsed.get_critical_option("source-address") == .Some("192.0.2.0/24")
+    assert reparsed.has_extension("permit-pty")
+    reparsed.verify_ed25519()?
+
+    // Unsorted critical options rejected!
+    let bad_crit: Vec<(str, str)> = Vec.new<(str, str)>()
+    bad_crit.push(("source-address", "10.0.0.0/8"))
+    bad_crit.push(("force-command", "/bin/true"))
+    let empty_p: Vec<str> = Vec.new<str>()
+    let empty_e: Vec<(str, str)> = Vec.new<(str, str)>()
+    let bad_res: Result<Certificate, SshError> = try Certificate.sign_ed25519(
+        [0x22u8; 16],
+        .Ed25519(ca_kp.public),
+        1u64,
+        .User,
+        "bad-order",
+        move empty_p,
+        1u64,
+        2u64,
+        move bad_crit,
+        move empty_e,
+        ca_kp.private_seed,
+        "",
+    )
+    assert bad_res is .Err(.InvalidCertField)
+}
+
+test "certificate negative validations: invalid cert_type, CA is cert, >256 principals, outer algo mismatch" {
+    // Mismatched outer cert type
+    let bad_outer: str = FIX_ED25519_CERT.replace("ssh-ed25519-cert-v01@openssh.com", "ssh-rsa-cert-v01@openssh.com")
+    assert (try Certificate.from_openssh(bad_outer)) is .Err(.AlgorithmMismatch)
+
+    // Invalid cert_type (0 and 3)
+    assert (try CertType.from_u32(0u32)) is .Err(.InvalidCertType { value: 0u32 })
+    assert (try CertType.from_u32(3u32)) is .Err(.InvalidCertType { value: 3u32 })
+
+    // > 256 principals rejected
+    let many: Vec<str> = Vec.with_capacity<str>(257u64)
+    for _ in 0u64..257u64 {
+        many.push("u")
+    }
+    let pk: KeyData = .Ed25519(Ed25519PublicKey.new([1u8; 32]))
+    assert (try encode_certificate_tbs(
+        .Ed25519, [1u8; 16], pk, 0u64, .User, "k", many.view_of(), 0u64, 10u64, [], [], [], pk,
+    )) is .Err(.InvalidCertField)
+
+    // Wire-decoded certificate whose CA signature_key is itself a certificate MUST be rejected!
+    let w_ca: Writer = Writer.new()
+    w_ca.write_str("ssh-ed25519-cert-v01@openssh.com")?
+    w_ca.write_bytes([1u8; 16])?
+    w_ca.write_bytes([2u8; 32])?
+    w_ca.write_u64(1u64)
+    w_ca.write_u32(1u32)
+    w_ca.write_str("kid")?
+    w_ca.write_u32(0u32) // principals
+    w_ca.write_u64(0u64)
+    w_ca.write_u64(100u64)
+    w_ca.write_u32(0u32) // critical_options
+    w_ca.write_u32(0u32) // extensions
+    w_ca.write_u32(0u32) // reserved
+    let ca_m: u64 = w_ca.begin_prefixed()
+    w_ca.write_str("ssh-ed25519-cert-v01@openssh.com")?
+    w_ca.end_prefixed(ca_m)?
+    assert (try Certificate.from_bytes(w_ca.as_bytes())) is .Err(.InvalidCertField)
+
+    // Wire-decoded certificate with duplicate / out-of-order critical options rejected!
+    let w_dup: Writer = Writer.new()
+    w_dup.write_str("ssh-ed25519-cert-v01@openssh.com")?
+    w_dup.write_bytes([1u8; 16])?
+    w_dup.write_bytes([2u8; 32])?
+    w_dup.write_u64(1u64)
+    w_dup.write_u32(1u32)
+    w_dup.write_str("kid")?
+    w_dup.write_u32(0u32) // principals
+    w_dup.write_u64(0u64)
+    w_dup.write_u64(100u64)
+    let cm: u64 = w_dup.begin_prefixed()
+    w_dup.write_str("zeta")?
+    w_dup.write_u32(0u32)
+    w_dup.write_str("alpha")?
+    w_dup.write_u32(0u32)
+    w_dup.end_prefixed(cm)?
+    assert (try Certificate.from_bytes(w_dup.as_bytes())) is .Err(.InvalidCertField)
+}
+
+// ---------------------------------------------------------------------------
+// Private key tests
+// ---------------------------------------------------------------------------
+
+test "decode unencrypted Ed25519 private key (70-col and 64-col), verify seed, roundtrip & wipe" {
+    let k70: PrivateKey = PrivateKey.from_openssh(FIX_ED25519_PRIV)?
+    let k64: PrivateKey = PrivateKey.from_openssh(FIX_ED25519_64COLS)?
+    assert k70 == k64
+    assert !k70.is_encrypted()
+    assert k70.cipher == .None
+    assert k70.kdf == .None
+    assert k70.algorithm() == .Ed25519
+    assert k70.public_key.comment == "user@example.com"
+    assert k70.fingerprint_sha256()?.to_str() == "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ"
+    assert k70.fingerprint_md5()?.to_str() == "MD5:ae:6f:ba:1b:70:2c:ae:c7:5c:ab:6e:4d:5e:d4:c7:23"
+
+    if k70.key_data is .Ed25519(kp) {
+        assert std.enc.hex_str_in(kp.public.bytes, .Lower) == "b33eaef37ea2df7caa010defdea34e241f65f1b529a4f43ed14327f5c54aab62"
+        assert std.enc.hex_str_in(kp.private_seed, .Lower) == "b606c222d10c16dae16c70a4d45173472ec617e05c656920d26e56c08fb591ed"
+        assert kp.verify_seed()
+        assert Ed25519Keypair.from_seed(kp.private_seed) == kp
+    } else {
+        assert false
+    }
+
+    // Exact PEM roundtrip matches original 70-col OpenSSH PEM byte-for-byte!
+    assert k70.to_openssh()? == FIX_ED25519_PRIV
+
+    // Wipe zeroes secret seed
+    let wiped: PrivateKey = k70
+    wiped.wipe()
+    if wiped.key_data is .Ed25519(wkp) {
+        let zeros: [u8; 32] = [0u8; 32]
+        assert std.crypto.ct_eq_fixed(wkp.private_seed, zeros)
+    } else {
+        assert false
+    }
+}
+
+test "decode unencrypted ECDSA P-256 (normal + short scalar), P-384, P-521, RSA-3072, DSA-1024, Opaque, padless & PuTTYgen" {
+    let p256: PrivateKey = PrivateKey.from_openssh(FIX_ECDSA_P256_PRIV)?
+    assert p256.algorithm() == Algorithm.ecdsa_p256()
+    assert p256.fingerprint_sha256()?.to_str() == "SHA256:JQ6FV0rf7qqJHZqIj4zNH8eV0oB8KLKh9Pph3FTD98g"
+    if p256.key_data is .Ecdsa(kp) {
+        assert kp.scalar.len() == 32u64
+    } else {
+        assert false
+    }
+    assert p256.to_openssh()? == FIX_ECDSA_P256_PRIV
+
+    // Short 31-byte ECDSA P-256 scalar left-padded to 32 bytes and roundtrips cleanly
+    let p256_short: PrivateKey = PrivateKey.from_openssh(FIX_ECDSA_P256_SHORT)?
+    if p256_short.key_data is .Ecdsa(kp) {
+        assert kp.scalar.len() == 32u64 && kp.scalar[0u64] == 0u8
+    } else {
+        assert false
+    }
+    assert p256_short.to_openssh()? == FIX_ECDSA_P256_SHORT
+
+    let p384: PrivateKey = PrivateKey.from_openssh(FIX_ECDSA_P384_PRIV)?
+    assert p384.algorithm() == Algorithm.ecdsa_p384()
+    assert p384.fingerprint_sha256()?.to_str() == "SHA256:nkGE8oV7pHvOiPKHtQRs67WUPiVLRxbNu//gV/k4Vjw"
+    if p384.key_data is .Ecdsa(kp) { assert kp.scalar.len() == 48u64 } else { assert false }
+    assert p384.to_openssh()? == FIX_ECDSA_P384_PRIV
+
+    let p521: PrivateKey = PrivateKey.from_openssh(FIX_ECDSA_P521_PRIV)?
+    assert p521.algorithm() == Algorithm.ecdsa_p521()
+    assert p521.fingerprint_sha256()?.to_str() == "SHA256:l3AUUMK6Q2BbuiqvMx2fs97f8LUYq7sWCAx7q5m3S6M"
+    if p521.key_data is .Ecdsa(kp) { assert kp.scalar.len() == 66u64 } else { assert false }
+    assert p521.to_openssh()? == FIX_ECDSA_P521_PRIV
+
+    let rsa: PrivateKey = PrivateKey.from_openssh(FIX_RSA_3072_PRIV)?
+    assert rsa.algorithm() == Algorithm.rsa()
+    assert rsa.fingerprint_sha256()?.to_str() == "SHA256:Fmxts/GcV77PakFnf1Ueki5mpU4ZjUQWGRjZGAo3n/I"
+    if rsa.key_data is .Rsa(kp) {
+        assert kp.public.key_bits() == 3072u64
+        assert !kp.d.is_zero() && !kp.iqmp.is_zero() && !kp.p.is_zero() && !kp.q.is_zero()
+    } else {
+        assert false
+    }
+    assert rsa.to_openssh()? == FIX_RSA_3072_PRIV
+
+    let dsa: PrivateKey = PrivateKey.from_openssh(FIX_DSA_1024_PRIV)?
+    assert dsa.algorithm() == .Dsa
+    assert dsa.fingerprint_sha256()?.to_str() == "SHA256:Nh0Me49Zh9fDw/VYUfq43IJmI1T+XrjiYONPND8GzaM"
+    assert dsa.to_openssh()? == FIX_DSA_1024_PRIV
+
+    let op: PrivateKey = PrivateKey.from_openssh(FIX_OPAQUE_PRIV)?
+    assert op.algorithm() == .Other("name@example.com")
+    assert op.public_key.comment == "comment@example.com"
+    assert op.to_openssh()? == FIX_OPAQUE_PRIV
+
+    // Padless key (0 padding bytes) & PuTTYgen overpadded key (16 bytes padding 1..=16)
+    let padless: PrivateKey = PrivateKey.from_openssh(FIX_PADLESS_WONDER)?
+    assert padless.algorithm() == Algorithm.ecdsa_p256()
+    assert padless.public_key.comment == ""
+    assert padless.to_openssh()? == FIX_PADLESS_WONDER
+
+    let putty: PrivateKey = PrivateKey.from_openssh(FIX_PUTTYGEN_OVERPADDED)?
+    assert putty.algorithm() == .Ed25519
+    assert putty.public_key.comment == "eddsa-key-20241227a1234567890"
+}
+
+test "encrypted private keys preserve cipher, bcrypt salt/rounds, public key, ciphertext & AEAD tag" {
+    // aes256-ctr (no AEAD tag)
+    let ctr: PrivateKey = PrivateKey.from_openssh(FIX_ENC_AES256_CTR)?
+    assert ctr.is_encrypted()
+    assert ctr.cipher == .Aes256Ctr
+    if ctr.kdf is .Bcrypt { salt, rounds } {
+        assert salt.len() == 16u64
+        assert rounds == 16u32
+    } else {
+        assert false
+    }
+    assert ctr.fingerprint_sha256()?.to_str() == "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ"
+    if ctr.key_data is .Encrypted(eb) {
+        assert eb.auth_tag.is_none()
+        assert eb.ciphertext.len() > 0u64 && (eb.ciphertext.len() % 16u64) == 0u64
+    } else {
+        assert false
+    }
+    assert ctr.to_openssh()? == FIX_ENC_AES256_CTR
+
+    // aes256-gcm@openssh.com (with 16-byte AEAD tag)
+    let gcm: PrivateKey = PrivateKey.from_openssh(FIX_ENC_AES256_GCM)?
+    assert gcm.is_encrypted()
+    assert gcm.cipher == .Aes256Gcm
+    if gcm.key_data is .Encrypted(eb) {
+        assert eb.auth_tag.is_some()
+    } else {
+        assert false
+    }
+    assert gcm.to_openssh()? == FIX_ENC_AES256_GCM
+
+    // chacha20-poly1305@openssh.com (with 16-byte AEAD tag)
+    let chacha: PrivateKey = PrivateKey.from_openssh(FIX_ENC_CHACHA20)?
+    assert chacha.is_encrypted()
+    assert chacha.cipher == .ChaCha20Poly1305
+    if chacha.key_data is .Encrypted(eb) {
+        assert eb.auth_tag.is_some()
+    } else {
+        assert false
+    }
+    assert chacha.to_openssh()? == FIX_ENC_CHACHA20
+}
+
+test "private key strict error checks: PEM, magic, checkint mismatch, bad padding, mismatched pubkey" {
+    // Bad PEM header / footer
+    assert (try PrivateKey.from_openssh("-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----\n")) is .Err(.InvalidPemFormat)
+    assert (try PrivateKey.from_openssh("not a pem")) is .Err(.InvalidPemFormat)
+
+    // Corrupt magic byte
+    let raw: Vec<u8> = decode_openssh_pem(FIX_ED25519_PRIV)?
+    let bad_magic: Vec<u8> = raw.clone()
+    bad_magic[13u64] = 50u8 // '2' instead of '1'
+    assert (try PrivateKey.from_bytes(bad_magic.view_of())) is .Err(.InvalidPrivateKeyMagic)
+
+    // Corrupt last padding byte (5 -> 99)
+    let bad_pad: Vec<u8> = raw.clone()
+    let last_idx: u64 = bad_pad.len() - 1u64
+    bad_pad[last_idx] = 99u8
+    assert (try PrivateKey.from_bytes(bad_pad.view_of())) is .Err(.InvalidPadding)
+
+    // Corrupt checkint1 != checkint2
+    // In id_ed25519: magic(15) + cipher(8) + kdf(8) + kdfopts(4) + nkeys(4) + pub_len(4) + pub(51) + priv_len(4) = 98
+    let bad_ci: Vec<u8> = raw.clone()
+    bad_ci[98u64] = bad_ci[98u64] ^ 1u8
+    assert (try PrivateKey.from_bytes(bad_ci.view_of())) is .Err(.CheckintMismatch)
+
+    // Corrupt second copy of Ed25519 public key inside private block -> InvalidKeyComponent
+    let bad_pk: Vec<u8> = raw.clone()
+    // Byte inside the 32-byte pubkey copy at the end of the 64-byte Ed25519 pair
+    let pub2_idx: u64 = bad_pk.len() - 30u64
+    bad_pk[pub2_idx] = bad_pk[pub2_idx] ^ 1u8
+    assert (try PrivateKey.from_bytes(bad_pk.view_of())) is .Err(.InvalidKeyComponent)
+
+    // Unsupported num_keys == 2 rejected
+    let bad_nkeys: Vec<u8> = raw.clone()
+    // Offset of nkeys: magic(15) + cipher(8) + kdf(8) + kdfopts(4) = 35..39
+    bad_nkeys[38u64] = 2u8
+    assert (try PrivateKey.from_bytes(bad_nkeys.view_of())) is .Err(.UnsupportedKeyCount { count: 2u32 })
+
+    // CRLF line endings in OpenSSH PEM parse identically to LF
+    let crlf_pem: str = FIX_ED25519_PRIV.replace("\n", "\r\n")
+    assert PrivateKey.from_openssh(crlf_pem)? == PrivateKey.from_openssh(FIX_ED25519_PRIV)?
+
+    // SshError.format produces non-empty diagnostic messages
+    assert !SshError.CheckintMismatch.format().is_empty()
+    assert !SshError.InvalidMpintEncoding.format().is_empty()
+    assert !SshError.InvalidSec1Point.format().is_empty()
+    assert !SshError.SignatureVerificationFailed.format().is_empty()
+}

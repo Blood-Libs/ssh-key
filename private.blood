@@ -1,0 +1,739 @@
+/// OpenSSH Private Key format (`PROTOCOL.key`): PEM armor (`-----BEGIN OPENSSH PRIVATE KEY-----`),
+/// `openssh-key-v1\0` header, full decoding/encoding of unencrypted keys (`ciphername == "none"`),
+/// strict `checkint` and deterministic `1, 2, ..., k` padding validation, and lossless structural
+/// preservation of encrypted keys (`cipher`, `kdf`, `rounds`, `salt`, `public_key`, `ciphertext`, `auth_tag`).
+namespace ssh_key
+
+/// PEM header line for OpenSSH private keys.
+pub const PEM_BEGIN_OPENSSH_PRIVATE_KEY: str = "-----BEGIN OPENSSH PRIVATE KEY-----"
+
+/// PEM footer line for OpenSSH private keys.
+pub const PEM_END_OPENSSH_PRIVATE_KEY: str = "-----END OPENSSH PRIVATE KEY-----"
+
+/// Standard OpenSSH PEM Base64 wrap width (70 columns, matching `ssh-keygen`).
+pub const OPENSSH_PEM_LINE_WIDTH: u64 = 70u64
+
+/// Binary magic prefix (`"openssh-key-v1\0"`, 15 bytes).
+priv const AUTH_MAGIC: [u8; 15] = [
+    111u8, 112u8, 101u8, 110u8, 115u8, 115u8, 104u8, 45u8,
+    107u8, 101u8, 121u8, 45u8, 118u8, 49u8, 0u8,
+]
+
+/// Maximum padding bytes allowed on unencrypted private keys (8 for OpenSSH, up to 16 for PuTTYgen).
+priv const MAX_PRIVATE_PADDING: u64 = 16u64
+
+// ---------------------------------------------------------------------------
+// Algorithm-specific private keypair structs
+// ---------------------------------------------------------------------------
+
+/// Ed25519 private/public keypair (32-byte private seed + 32-byte public key).
+@derive(Copy)
+pub struct Ed25519Keypair {
+    /// 32-byte public key.
+    pub public: Ed25519PublicKey,
+    /// 32-byte RFC 8032 private seed.
+    pub private_seed: [u8; 32],
+}
+
+/// Derive an `Ed25519Keypair` from its 32-byte RFC 8032 private seed.
+pub fn Ed25519Keypair.from_seed(seed: [u8; 32]) -> Ed25519Keypair {
+    let pub_bytes: [u8; 32] = std.crypto.ed25519_public(seed)
+    Ed25519Keypair {
+        public: Ed25519PublicKey.new(pub_bytes),
+        private_seed: seed,
+    }
+}
+
+/// Verify in constant time that `kp.public` matches the public key derived from `kp.private_seed`.
+pub fn Ed25519Keypair.verify_seed(kp: Ed25519Keypair) -> bool {
+    let derived: [u8; 32] = std.crypto.ed25519_public(kp.private_seed)
+    std.crypto.ct_eq_fixed(kp.public.bytes, derived)
+}
+
+/// Zeroize the private seed bytes in place.
+pub fn Ed25519Keypair.wipe(mut kp: Ed25519Keypair) {
+    std.mem.volatile_zero(mut kp.private_seed)
+}
+
+impl std.Eq for Ed25519Keypair {
+    fn eq(a: Ed25519Keypair, b: Ed25519Keypair) -> bool {
+        a.public == b.public && std.crypto.ct_eq_fixed(a.private_seed, b.private_seed)
+    }
+}
+
+/// RSA private/public keypair (`n`, `e`, `d`, `iqmp`, `p`, `q` per OpenSSH `PROTOCOL.key`).
+pub struct RsaKeypair {
+    /// RSA public key (`e`, `n`).
+    pub public: RsaPublicKey,
+    /// Private exponent `d`.
+    pub d: Mpint,
+    /// CRT coefficient `q^-1 mod p`.
+    pub iqmp: Mpint,
+    /// First prime factor `p`.
+    pub p: Mpint,
+    /// Second prime factor `q`.
+    pub q: Mpint,
+}
+
+/// Construct a validated `RsaKeypair`, rejecting any zero private component.
+pub fn RsaKeypair.new(
+    move public: RsaPublicKey,
+    move d: Mpint,
+    move iqmp: Mpint,
+    move p: Mpint,
+    move q: Mpint,
+) -> RsaKeypair fails { SshError } {
+    if d.is_zero() || iqmp.is_zero() || p.is_zero() || q.is_zero() {
+        fail SshError.InvalidKeyComponent
+    }
+    RsaKeypair { public: public, d: d, iqmp: iqmp, p: p, q: q }
+}
+
+/// Zeroize private RSA components in place.
+pub fn RsaKeypair.wipe(mut kp: RsaKeypair) {
+    kp.d.wipe()
+    kp.iqmp.wipe()
+    kp.p.wipe()
+    kp.q.wipe()
+}
+
+impl std.Eq for RsaKeypair {
+    fn eq(a: RsaKeypair, b: RsaKeypair) -> bool {
+        a.public == b.public && a.d == b.d && a.iqmp == b.iqmp && a.p == b.p && a.q == b.q
+    }
+}
+
+/// ECDSA private/public keypair (NIST P-256/384/521 public point + fixed-width big-endian scalar).
+pub struct EcdsaKeypair {
+    /// ECDSA public key (curve + uncompressed SEC1 point).
+    pub public: EcdsaPublicKey,
+    /// Fixed-width big-endian private scalar (32, 48, or 66 bytes, left-padded with zeros if short).
+    pub scalar: Vec<u8>,
+}
+
+/// Zeroize the private scalar bytes in place.
+pub fn EcdsaKeypair.wipe(mut kp: EcdsaKeypair) {
+    let n: u64 = kp.scalar.len()
+    if n > 0u64 {
+        let s: [u8] = kp.scalar.items.slice_mut(0u64, n)
+        std.mem.volatile_zero_slice(mut s)
+    }
+    kp.scalar.clear()
+}
+
+impl std.Eq for EcdsaKeypair {
+    fn eq(a: EcdsaKeypair, b: EcdsaKeypair) -> bool {
+        a.public == b.public && std.crypto.ct_eq(a.scalar.view_of(), b.scalar.view_of())
+    }
+}
+
+/// DSA private/public keypair (`p`, `q`, `g`, `y`, `x`).
+pub struct DsaKeypair {
+    /// DSA public parameters and public key `y`.
+    pub public: DsaPublicKey,
+    /// Private exponent `x` (non-zero).
+    pub x: Mpint,
+}
+
+/// Construct a validated `DsaKeypair`, rejecting zero `x`.
+pub fn DsaKeypair.new(move public: DsaPublicKey, move x: Mpint) -> DsaKeypair fails { SshError } {
+    if x.is_zero() {
+        fail SshError.InvalidKeyComponent
+    }
+    DsaKeypair { public: public, x: x }
+}
+
+/// Zeroize private exponent `x` in place.
+pub fn DsaKeypair.wipe(mut kp: DsaKeypair) {
+    kp.x.wipe()
+}
+
+impl std.Eq for DsaKeypair {
+    fn eq(a: DsaKeypair, b: DsaKeypair) -> bool {
+        a.public == b.public && a.x == b.x
+    }
+}
+
+/// FIDO/U2F Security Key Ed25519 key handle (`sk-ssh-ed25519@openssh.com`, `PROTOCOL.u2f`).
+@derive(Eq)
+pub struct SkEd25519Keypair {
+    pub public: SkEd25519PublicKey,
+    pub flags: u8,
+    pub key_handle: Vec<u8>,
+    pub reserved: Vec<u8>,
+}
+
+/// FIDO/U2F Security Key ECDSA P-256 key handle (`sk-ecdsa-sha2-nistp256@openssh.com`, `PROTOCOL.u2f`).
+@derive(Eq)
+pub struct SkEcdsaP256Keypair {
+    pub public: SkEcdsaSha2NistP256PublicKey,
+    pub flags: u8,
+    pub key_handle: Vec<u8>,
+    pub reserved: Vec<u8>,
+}
+
+/// Opaque custom-algorithm keypair (`name@domain`).
+@derive(Eq)
+pub struct OpaqueKeypair {
+    pub public: OpaquePublicKey,
+    pub private_bytes: Vec<u8>,
+}
+
+/// Preserved encrypted private key payload (for keys encrypted with AES/ChaCha20/3DES).
+@derive(Eq)
+pub struct EncryptedPrivateBlock {
+    /// Encrypted private section bytes (multiple of `cipher.block_size()`).
+    pub ciphertext: Vec<u8>,
+    /// Optional 16-byte AEAD authentication tag (`aes*-gcm@openssh.com`, `chacha20-poly1305@openssh.com`).
+    pub auth_tag: Option<[u8; 16]>,
+}
+
+/// Private keypair payload variants stored inside `PrivateKey`.
+@derive(Eq)
+pub enum KeypairData {
+    Ed25519(Ed25519Keypair),
+    Rsa(RsaKeypair),
+    Ecdsa(EcdsaKeypair),
+    Dsa(DsaKeypair),
+    SkEd25519(SkEd25519Keypair),
+    SkEcdsaSha2NistP256(SkEcdsaP256Keypair),
+    Other(OpaqueKeypair),
+    Encrypted(EncryptedPrivateBlock),
+}
+
+/// True if `kd` holds an encrypted private block.
+@inline
+pub fn KeypairData.is_encrypted(kd: KeypairData) -> bool {
+    kd is .Encrypted(_)
+}
+
+/// Extract the `KeyData` (public key) corresponding to an unencrypted `KeypairData`.
+pub fn KeypairData.to_public_key_data(kd: KeypairData) -> KeyData fails { SshError } {
+    match kd {
+        .Ed25519(kp) => .Ed25519(kp.public),
+        .Rsa(kp) => .Rsa(kp.public.clone()),
+        .Ecdsa(kp) => .Ecdsa(kp.public.clone()),
+        .Dsa(kp) => .Dsa(kp.public.clone()),
+        .SkEd25519(kp) => .SkEd25519(kp.public.clone()),
+        .SkEcdsaSha2NistP256(kp) => .SkEcdsaSha2NistP256(kp.public.clone()),
+        .Other(kp) => .Other(kp.public.clone()),
+        .Encrypted(_) => fail SshError.EncryptedKey,
+    }
+}
+
+/// Decode an unencrypted `KeypairData` inside the OpenSSH private key block.
+priv fn decode_keypair_data(mut r: Reader) -> KeypairData fails { SshError } {
+    let alg_str: str = r.read_str()?
+    let alg: Algorithm = Algorithm.parse(alg_str)?
+    match alg {
+        .Ed25519 => {
+            let pub_k: Ed25519PublicKey = Ed25519PublicKey.decode(mut r)?
+            let pair_slice: [u8] = r.read_bytes_slice()?
+            if pair_slice.len() != 64u64 {
+                fail SshError.InvalidKeyLength { expected: 64u64, found: pair_slice.len() }
+            }
+            let seed: [u8; 32] = [0u8; 32]
+            let pub2: [u8; 32] = [0u8; 32]
+            for i in 0u64..32u64 {
+                seed[i] = pair_slice[i]
+                pub2[i] = pair_slice[32u64 + i]
+            }
+            // Both copies of the public key in the private block MUST match
+            if !std.crypto.ct_eq_fixed(pub_k.bytes, pub2) {
+                fail SshError.InvalidKeyComponent
+            }
+            .Ed25519(Ed25519Keypair { public: pub_k, private_seed: seed })
+        }
+        .Rsa { .. } => {
+            // OpenSSH private format stores (n, e) before (d, iqmp, p, q) — reversed from public (e, n)!
+            let n: Mpint = r.read_mpint()?
+            let e: Mpint = r.read_mpint()?
+            let pub_k: RsaPublicKey = RsaPublicKey.new(move e, move n)?
+            let d: Mpint = r.read_mpint()?
+            let iqmp: Mpint = r.read_mpint()?
+            let p: Mpint = r.read_mpint()?
+            let q: Mpint = r.read_mpint()?
+            .Rsa(RsaKeypair.new(move pub_k, move d, move iqmp, move p, move q)?)
+        }
+        .Ecdsa(curve) => {
+            let pub_k: EcdsaPublicKey = EcdsaPublicKey.decode(curve, mut r)?
+            let mag: [u8] = r.read_mpint_slice()?
+            let fsize: u64 = curve.field_size()
+            if mag.len() == 0u64 || mag.len() > fsize {
+                fail SshError.InvalidKeyComponent
+            }
+            // Left-pad short big-endian scalars to exact curve field width (32/48/66 bytes)
+            let pad: u64 = fsize - mag.len()
+            let scalar: Vec<u8> = Vec.with_capacity<u8>(fsize)
+            for _ in 0u64..pad {
+                scalar.push(0u8)
+            }
+            for i in 0u64..mag.len() {
+                scalar.push(mag[i])
+            }
+            .Ecdsa(EcdsaKeypair { public: pub_k, scalar: scalar })
+        }
+        .Dsa => {
+            let pub_k: DsaPublicKey = DsaPublicKey.decode(mut r)?
+            let x: Mpint = r.read_mpint()?
+            .Dsa(DsaKeypair.new(move pub_k, move x)?)
+        }
+        .SkEd25519 => {
+            let pub_k: SkEd25519PublicKey = SkEd25519PublicKey.decode(mut r)?
+            let flags: u8 = r.read_u8()?
+            let handle: Vec<u8> = r.read_bytes()?
+            let reserved: Vec<u8> = r.read_bytes()?
+            .SkEd25519(SkEd25519Keypair {
+                public: pub_k,
+                flags: flags,
+                key_handle: handle,
+                reserved: reserved,
+            })
+        }
+        .SkEcdsaSha2NistP256 => {
+            let pub_k: SkEcdsaSha2NistP256PublicKey = SkEcdsaSha2NistP256PublicKey.decode(mut r)?
+            let flags: u8 = r.read_u8()?
+            let handle: Vec<u8> = r.read_bytes()?
+            let reserved: Vec<u8> = r.read_bytes()?
+            .SkEcdsaSha2NistP256(SkEcdsaP256Keypair {
+                public: pub_k,
+                flags: flags,
+                key_handle: handle,
+                reserved: reserved,
+            })
+        }
+        .Other(name) => {
+            let pub_bytes: Vec<u8> = r.read_bytes()?
+            let priv_bytes: Vec<u8> = r.read_bytes()?
+            .Other(OpaqueKeypair {
+                public: OpaquePublicKey { algorithm: name, bytes: pub_bytes },
+                private_bytes: priv_bytes,
+            })
+        }
+    }
+}
+
+/// Encode an unencrypted `KeypairData` into the OpenSSH private key block.
+priv fn encode_keypair_data(kd: KeypairData, mut w: Writer) fails { SshError } {
+    match kd {
+        .Ed25519(kp) => {
+            w.write_str("ssh-ed25519")?
+            kp.public.encode(mut w)?
+            let pair: [u8; 64] = [0u8; 64]
+            for i in 0u64..32u64 {
+                pair[i] = kp.private_seed[i]
+                pair[32u64 + i] = kp.public.bytes[i]
+            }
+            w.write_bytes(pair)?
+            std.mem.volatile_zero(mut pair)
+        }
+        .Rsa(kp) => {
+            w.write_str("ssh-rsa")?
+            w.write_mpint(kp.public.n)?
+            w.write_mpint(kp.public.e)?
+            w.write_mpint(kp.d)?
+            w.write_mpint(kp.iqmp)?
+            w.write_mpint(kp.p)?
+            w.write_mpint(kp.q)?
+        }
+        .Ecdsa(kp) => {
+            w.write_str(Algorithm.Ecdsa(kp.public.curve).as_str())?
+            kp.public.encode(mut w)?
+            w.write_mpint_bytes(kp.scalar.view_of())?
+        }
+        .Dsa(kp) => {
+            w.write_str("ssh-dss")?
+            kp.public.encode(mut w)?
+            w.write_mpint(kp.x)?
+        }
+        .SkEd25519(kp) => {
+            w.write_str("sk-ssh-ed25519@openssh.com")?
+            kp.public.encode(mut w)?
+            w.write_u8(kp.flags)
+            w.write_bytes(kp.key_handle.view_of())?
+            w.write_bytes(kp.reserved.view_of())?
+        }
+        .SkEcdsaSha2NistP256(kp) => {
+            w.write_str("sk-ecdsa-sha2-nistp256@openssh.com")?
+            kp.public.encode(mut w)?
+            w.write_u8(kp.flags)
+            w.write_bytes(kp.key_handle.view_of())?
+            w.write_bytes(kp.reserved.view_of())?
+        }
+        .Other(kp) => {
+            w.write_str(kp.public.algorithm)?
+            w.write_bytes(kp.public.bytes.view_of())?
+            w.write_bytes(kp.private_bytes.view_of())?
+        }
+        .Encrypted(_) => fail SshError.EncryptedKey,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// PEM Armor Codec (`-----BEGIN OPENSSH PRIVATE KEY-----`)
+// ---------------------------------------------------------------------------
+
+/// Strip ASCII whitespace (`' '`, `'\t'`, `'\r'`) from the end of a line slice.
+priv fn trim_line_end(line: [u8]) -> [u8] {
+    let end: u64 = line.len()
+    while end > 0u64 {
+        let c: u8 = line[end - 1u64]
+        if c == 13u8 || c == 32u8 || c == 9u8 {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    line[0u64..end]
+}
+
+/// Compare two byte slices for exact equality.
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Decode OpenSSH private key PEM armor into its raw binary payload.
+pub fn decode_openssh_pem(pem: str) -> Vec<u8> fails { SshError } {
+    let raw: [u8] = pem
+    let n: u64 = raw.len()
+    let begin_hdr: [u8] = PEM_BEGIN_OPENSSH_PRIVATE_KEY
+    let end_hdr: [u8] = PEM_END_OPENSSH_PRIVATE_KEY
+
+    let pos: u64 = 0u64
+    let found_begin: bool = false
+    let found_end: bool = false
+    let b64_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+
+    while pos < n {
+        let line_start: u64 = pos
+        while pos < n && raw[pos] != 10u8 {
+            pos += 1u64
+        }
+        let line_end: u64 = pos
+        if pos < n && raw[pos] == 10u8 {
+            pos += 1u64
+        }
+        let trimmed: [u8] = trim_line_end(raw[line_start..line_end])
+        if !found_begin {
+            if trimmed.len() == 0u64 {
+                continue
+            }
+            if bytes_eq(trimmed, begin_hdr) {
+                found_begin = true
+                continue
+            }
+            fail SshError.InvalidPemFormat
+        }
+        if !found_end {
+            if bytes_eq(trimmed, end_hdr) {
+                found_end = true
+                continue
+            }
+            if trimmed.len() == 0u64 {
+                fail SshError.InvalidPemFormat
+            }
+            // Reject whitespace inside Base64 body lines
+            for i in 0u64..trimmed.len() {
+                let c: u8 = trimmed[i]
+                if c == 32u8 || c == 9u8 {
+                    fail SshError.InvalidPemFormat
+                }
+            }
+            b64_buf.push_bytes(trimmed)
+        } else {
+            // Only empty trailing lines allowed after END marker
+            if trimmed.len() != 0u64 {
+                fail SshError.InvalidPemFormat
+            }
+        }
+    }
+
+    if !found_begin || !found_end || b64_buf.is_empty() {
+        fail SshError.InvalidPemFormat
+    }
+
+    std.enc.base64_decode_vec(b64_buf.view_of(), .Standard) catch {
+        std.Malformed { at } => fail SshError.InvalidBase64 { at: at }
+    }
+}
+
+/// Encode raw binary private key bytes into standard 70-column OpenSSH PEM armor.
+pub fn encode_openssh_pem(bytes: [u8]) -> str {
+    let b64: str = std.enc.base64_str(bytes, .Standard)
+    let b64_bytes: [u8] = b64
+    let blen: u64 = b64_bytes.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen + 128u64)
+    out.push_str(PEM_BEGIN_OPENSSH_PRIVATE_KEY)
+    out.push_byte(10u8)
+    let off: u64 = 0u64
+    while off < blen {
+        let rem: u64 = blen - off
+        let chunk: u64 = if rem > OPENSSH_PEM_LINE_WIDTH { OPENSSH_PEM_LINE_WIDTH } else { rem }
+        out.push_bytes(b64_bytes[off..(off + chunk)])
+        out.push_byte(10u8)
+        off += chunk
+    }
+    out.push_str(PEM_END_OPENSSH_PRIVATE_KEY)
+    out.push_byte(10u8)
+    out.into_str_lossy()
+}
+
+// ---------------------------------------------------------------------------
+// PrivateKey — OpenSSH Private Key container (`PROTOCOL.key`)
+// ---------------------------------------------------------------------------
+
+/// OpenSSH private key (`openssh-key-v1`).
+@derive(Eq)
+pub struct PrivateKey {
+    /// Cipher algorithm (`Cipher.None` for unencrypted keys).
+    pub cipher: Cipher,
+    /// KDF configuration (`Kdf.None` for unencrypted keys, `Kdf.Bcrypt` for passphrase-protected keys).
+    pub kdf: Kdf,
+    /// Checkint value from the unencrypted private section (`.None` if encrypted).
+    pub checkint: Option<u32>,
+    /// Public key (always stored in plaintext in the OpenSSH header, plus comment if unencrypted).
+    pub public_key: PublicKey,
+    /// Private keypair material (or preserved `Encrypted` block if encrypted).
+    pub key_data: KeypairData,
+}
+
+/// Construct an unencrypted `PrivateKey` from `key_data` and `comment`.
+pub fn PrivateKey.new(move key_data: KeypairData, comment: str) -> PrivateKey fails { SshError } {
+    let pub_kd: KeyData = key_data.to_public_key_data()?
+    PrivateKey {
+        cipher: .None,
+        kdf: .None,
+        checkint: .Some(0u32),
+        public_key: PublicKey.new(move pub_kd, comment),
+        key_data: key_data,
+    }
+}
+
+/// Decode an OpenSSH private key from raw binary wire bytes (`openssh-key-v1\0...`).
+pub fn PrivateKey.from_bytes(bytes: [u8]) -> PrivateKey fails { SshError } {
+    let r: Reader = Reader.new(bytes)
+
+    // 1. Magic header `"openssh-key-v1\0"`
+    let magic: [u8] = r.read_exact_slice(15u64)?
+    if !bytes_eq(magic, AUTH_MAGIC) {
+        fail SshError.InvalidPrivateKeyMagic
+    }
+
+    // 2. Cipher & KDF
+    let cipher_str: str = r.read_str()?
+    let cipher: Cipher = Cipher.parse(cipher_str)?
+    let kdf: Kdf = Kdf.decode(mut r)?
+
+    // 3. Key count (only single-key files supported by OpenSSH)
+    let nkeys: u32 = r.read_u32()?
+    if nkeys != 1u32 {
+        fail SshError.UnsupportedKeyCount { count: nkeys }
+    }
+
+    // 4. Plaintext public key blob
+    let pub_r: Reader = r.read_prefixed_reader()?
+    let outer_pub_kd: KeyData = KeyData.decode(mut pub_r)?
+    pub_r.finish()?
+
+    // 5. Encrypted vs unencrypted private section
+    if cipher.is_encrypted() {
+        let ciphertext: Vec<u8> = r.read_bytes()?
+        let bs: u64 = cipher.block_size()
+        if ciphertext.len() == 0u64 || (ciphertext.len() % bs) != 0u64 {
+            fail SshError.InvalidPadding
+        }
+        let auth_tag: Option<[u8; 16]> = if cipher.has_tag() {
+            let tag_slice: [u8] = r.read_exact_slice(16u64)?
+            let tag: [u8; 16] = [0u8; 16]
+            for i in 0u64..16u64 {
+                tag[i] = tag_slice[i]
+            }
+            .Some(tag)
+        } else {
+            .None
+        }
+        r.finish()?
+        return PrivateKey {
+            cipher: cipher,
+            kdf: kdf,
+            checkint: .None,
+            public_key: PublicKey.new(move outer_pub_kd, ""),
+            key_data: .Encrypted(EncryptedPrivateBlock {
+                ciphertext: ciphertext,
+                auth_tag: auth_tag,
+            }),
+        }
+    }
+
+    // Unencrypted key (`cipher == Cipher.None`): KDF MUST be `Kdf.None`
+    if !kdf.is_none() {
+        fail SshError.InvalidKdfOptions
+    }
+
+    let priv_r: Reader = r.read_prefixed_reader()?
+
+    // Check 8-byte block alignment
+    if (priv_r.remaining() % cipher.block_size()) != 0u64 {
+        fail SshError.InvalidPadding
+    }
+
+    // Checkints must match
+    let checkint1: u32 = priv_r.read_u32()?
+    let checkint2: u32 = priv_r.read_u32()?
+    if checkint1 != checkint2 {
+        fail SshError.CheckintMismatch
+    }
+
+    // Decode private keypair material and verify public key consistency
+    let kp: KeypairData = decode_keypair_data(mut priv_r)?
+    let inner_pub_kd: KeyData = kp.to_public_key_data()?
+    if inner_pub_kd != outer_pub_kd {
+        fail SshError.InvalidKeyComponent
+    }
+
+    // Comment (UTF-8 string)
+    let comment: str = priv_r.read_str()?
+
+    // Strict deterministic padding validation: 1, 2, 3, ..., pad_len
+    let pad_len: u64 = priv_r.remaining()
+    if pad_len > MAX_PRIVATE_PADDING {
+        fail SshError.InvalidPadding
+    }
+    for i in 0u64..pad_len {
+        let b: u8 = priv_r.read_u8()?
+        if b != (i + 1u64).to_u8() {
+            fail SshError.InvalidPadding
+        }
+    }
+    priv_r.finish()?
+    // Ensure outer wire stream has no trailing garbage
+    r.finish()?
+
+    PrivateKey {
+        cipher: cipher,
+        kdf: kdf,
+        checkint: .Some(checkint1),
+        public_key: PublicKey.new(move outer_pub_kd, comment),
+        key_data: kp,
+    }
+}
+
+/// Parse an OpenSSH PEM-armored private key (`-----BEGIN OPENSSH PRIVATE KEY-----`).
+pub fn PrivateKey.from_openssh(pem: str) -> PrivateKey fails { SshError } {
+    let raw: Vec<u8> = decode_openssh_pem(pem)?
+    PrivateKey.from_bytes(raw.view_of())?
+}
+
+/// Serialize `key` to raw OpenSSH private key binary wire bytes (`openssh-key-v1\0...`).
+pub fn PrivateKey.to_bytes(key: PrivateKey) -> Vec<u8> fails { SshError } {
+    let w: Writer = Writer.with_capacity(256u64)
+    w.write_raw(AUTH_MAGIC)
+    w.write_str(key.cipher.as_str())?
+    key.kdf.encode(mut w)?
+    w.write_u32(1u32)
+
+    // Public key blob
+    let pub_mark: u64 = w.begin_prefixed()
+    key.public_key.key_data.encode(mut w)?
+    w.end_prefixed(pub_mark)?
+
+    // Private section
+    match key.key_data {
+        .Encrypted(enc) => {
+            if !key.cipher.is_encrypted() {
+                fail SshError.EncryptedKey
+            }
+            w.write_bytes(enc.ciphertext.view_of())?
+            if enc.auth_tag is .Some(tag) {
+                w.write_raw(tag)
+            }
+        }
+        _ => {
+            if key.cipher.is_encrypted() {
+                fail SshError.EncryptedKey
+            }
+            let priv_mark: u64 = w.begin_prefixed()
+            let content_start: u64 = w.len()
+            let ci: u32 = key.checkint ?? 0u32
+            w.write_u32(ci)
+            w.write_u32(ci)
+            encode_keypair_data(key.key_data, mut w)?
+            w.write_str(key.public_key.comment)?
+            let unpadded: u64 = w.len() - content_start
+            let pad_len: u64 = key.cipher.padding_len(unpadded)
+            for i in 0u64..pad_len {
+                w.write_u8((i + 1u64).to_u8())
+            }
+            w.end_prefixed(priv_mark)?
+        }
+    }
+    w.into_vec()
+}
+
+/// Serialize `key` as a standard 70-column PEM-armored OpenSSH private key.
+pub fn PrivateKey.to_openssh(key: PrivateKey) -> str fails { SshError } {
+    let raw: Vec<u8> = key.to_bytes()?
+    encode_openssh_pem(raw.view_of())
+}
+
+/// True if `key` is encrypted (`cipher != Cipher.None`).
+@inline
+pub fn PrivateKey.is_encrypted(key: PrivateKey) -> bool {
+    key.cipher.is_encrypted() || key.key_data.is_encrypted()
+}
+
+/// Return the public key algorithm of `key`.
+@inline
+pub fn PrivateKey.algorithm(key: PrivateKey) -> Algorithm {
+    key.public_key.algorithm()
+}
+
+/// Compute the SHA-256 fingerprint of `key`'s public key.
+pub fn PrivateKey.fingerprint_sha256(key: PrivateKey) -> Fingerprint fails { SshError } {
+    key.public_key.fingerprint_sha256()?
+}
+
+/// Compute the legacy MD5 fingerprint of `key`'s public key.
+pub fn PrivateKey.fingerprint_md5(key: PrivateKey) -> Fingerprint fails { SshError } {
+    key.public_key.fingerprint_md5()?
+}
+
+/// Zeroize secret material inside `key` in place without cloning secrets.
+pub fn PrivateKey.wipe(mut key: PrivateKey) {
+    let placeholder: KeypairData = .Encrypted(EncryptedPrivateBlock {
+        ciphertext: Vec.new<u8>(),
+        auth_tag: .None,
+    })
+    let old: KeypairData = std.mem.replace(mut key.key_data, move placeholder)
+    key.key_data = match move old {
+        .Ed25519(kp) => {
+            let mut_kp: Ed25519Keypair = kp
+            mut_kp.wipe()
+            .Ed25519(mut_kp)
+        }
+        .Rsa(kp) => {
+            let mut_kp: RsaKeypair = kp
+            mut_kp.wipe()
+            .Rsa(mut_kp)
+        }
+        .Ecdsa(kp) => {
+            let mut_kp: EcdsaKeypair = kp
+            mut_kp.wipe()
+            .Ecdsa(mut_kp)
+        }
+        .Dsa(kp) => {
+            let mut_kp: DsaKeypair = kp
+            mut_kp.wipe()
+            .Dsa(mut_kp)
+        }
+        other => other,
+    }
+}

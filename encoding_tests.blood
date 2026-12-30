@@ -1,0 +1,272 @@
+/// Tests for RFC 4251 wire encoding (`Reader`, `Writer`, `Mpint`, `name-list`),
+/// anti-DoS bounds, `@budget(max_heap_allocs: 0)` zero-alloc `Reader` proof, and
+/// `Algorithm` / `EcdsaCurve` / `Cipher` / `Kdf` parsing & validation.
+namespace ssh_key
+
+// ---------------------------------------------------------------------------
+// Zero-allocation Reader hot-path helper under @budget(max_heap_allocs: 0)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_reader_probe(wire: [u8]) -> u64 fails { SshError } {
+    let r: Reader = Reader.new(wire)
+    let b: u8 = r.read_u8()?
+    let flag: bool = r.read_bool_strict()?
+    let v32: u32 = r.read_u32()?
+    let v64: u64 = r.read_u64()?
+    let s: [u8] = r.read_str_slice()?
+    let mp: [u8] = r.read_mpint_slice()?
+    let nl: [u8] = r.read_name_list_slice()?
+    let sub: Reader = r.read_prefixed_reader()?
+    let inner: u32 = sub.read_u32()?
+    sub.finish()?
+    r.finish()?
+    b.to_u64() + (if flag { 1u64 } else { 0u64 }) + v32.to_u64() + v64 + s.len() + mp.len() + nl.len() + inner.to_u64()
+}
+
+test "Reader zero-allocation primitives pass @budget(max_heap_allocs: 0)" {
+    let w: Writer = Writer.with_capacity(128u64)
+    w.write_u8(7u8)
+    w.write_bool(true)
+    w.write_u32(0x29b7_f4aau32)
+    w.write_u64(1000u64)
+    w.write_str("ssh-ed25519")?
+    w.write_mpint_bytes([0x80u8, 0x01u8])?
+    w.write_name_list(["ssh-ed25519", "rsa-sha2-512"])?
+    let mark: u64 = w.begin_prefixed()
+    w.write_u32(42u32)
+    w.end_prefixed(mark)?
+
+    let total: u64 = zero_alloc_reader_probe(w.as_bytes())?
+    let expected: u64 = 7u64 + 1u64 + 0x29b7_f4aau64 + 1000u64 + 11u64 + 2u64 + 24u64 + 42u64
+    assert total == expected
+}
+
+test "RFC 4251 primitives roundtrip and big-endian wire representation" {
+    let w: Writer = Writer.new()
+    w.write_u8(0xabu8)
+    w.write_bool(false)
+    w.write_bool(true)
+    w.write_u32(0x29b7_f4aau32) // RFC 4251 §5 example: 699921578
+    w.write_u64(0x0102_0304_0506_0708u64)
+    w.write_str("testing")?
+    w.write_bytes([1u8, 2u8, 3u8])?
+
+    let raw: Vec<u8> = w.into_vec()
+    let slice: [u8] = raw.view_of()
+    // Verify RFC 4251 §5 big-endian uint32 at offset 3..7
+    assert slice[3u64] == 0x29u8
+    assert slice[4u64] == 0xb7u8
+    assert slice[5u64] == 0xf4u8
+    assert slice[6u64] == 0xaau8
+
+    let r: Reader = Reader.new(slice)
+    assert r.read_u8()? == 0xabu8
+    assert r.read_bool()? == false
+    assert r.read_bool_strict()? == true
+    assert r.read_u32()? == 699_921_578u32
+    assert r.read_u64()? == 0x0102_0304_0506_0708u64
+    assert r.read_str()? == "testing"
+    let bs: Vec<u8> = r.read_bytes()?
+    assert bs.len() == 3u64 && bs[0u64] == 1u8 && bs[1u64] == 2u8 && bs[2u64] == 3u8
+    r.finish()?
+}
+
+test "RFC 4251 bool lenient vs strict" {
+    let buf: [u8; 3] = [0u8, 1u8, 42u8]
+    let r: Reader = Reader.new(buf)
+    assert !r.read_bool()?
+    assert r.read_bool()?
+    assert r.read_bool()?
+    r.finish()?
+
+    let r2: Reader = Reader.new(buf)
+    assert !r2.read_bool_strict()?
+    assert r2.read_bool_strict()?
+    let bad: Result<bool, SshError> = try r2.read_bool_strict()
+    assert bad is .Err(.InvalidBool { value: 42u8 })
+}
+
+test "RFC 4251 section 5 mpint canonical vectors" {
+    // Zero -> 00 00 00 00
+    let z: Mpint = Mpint.from_bytes([])?
+    assert z.is_zero()
+    assert z.bit_len() == 0u64
+    assert z.encoded_len() == 4u64
+    assert z.to_hex_lower() == "0"
+    let w0: Writer = Writer.new()
+    w0.write_mpint(z)?
+    assert w0.as_bytes().len() == 4u64
+    let r0: Reader = Reader.new(w0.as_bytes())
+    assert r0.read_mpint()? == z
+    r0.finish()?
+
+    // 0x9a378f9b2e332a7 -> 00 00 00 08 09 a3 78 f9 b2 e3 32 a7 (RFC 4251 §5 example)
+    let v1: Mpint = Mpint.from_bytes([0x09u8, 0xa3u8, 0x78u8, 0xf9u8, 0xb2u8, 0xe3u8, 0x32u8, 0xa7u8])?
+    assert v1.encoded_len() == 12u64
+    let w1: Writer = Writer.new()
+    w1.write_mpint(v1)?
+    let b1: [u8] = w1.as_bytes()
+    assert b1.len() == 12u64 && b1[3u64] == 8u8 && b1[4u64] == 0x09u8 && b1[11u64] == 0xa7u8
+    let r1: Reader = Reader.new(b1)
+    assert r1.read_mpint()? == v1
+    r1.finish()?
+
+    // 0x80 -> 00 00 00 02 00 80 (RFC 4251 §5 example: MSB set requires single 0x00 pad)
+    let v2: Mpint = Mpint.from_bytes([0x80u8])?
+    assert v2.encoded_len() == 6u64
+    assert v2.bit_len() == 8u64
+    let w2: Writer = Writer.new()
+    w2.write_mpint(v2)?
+    let b2: [u8] = w2.as_bytes()
+    assert b2.len() == 6u64 && b2[3u64] == 2u8 && b2[4u64] == 0x00u8 && b2[5u64] == 0x80u8
+    let r2: Reader = Reader.new(b2)
+    assert r2.read_mpint()? == v2
+    r2.finish()?
+
+    // Mpint.from_u64 and stripping leading zeros on construction
+    let v3: Mpint = Mpint.from_bytes([0x00u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8])?
+    assert v3 == Mpint.from_u64(65537u64)
+    assert v3.to_hex_lower() == "010001"
+    assert v3.to_hex_upper() == "010001"
+}
+
+test "RFC 4251 section 5 strict mpint rejects negative and non-minimal leading zeros" {
+    // Negative: [0,0,0,1, 0x80] and [0,0,0,2, 0xed, 0xcc]
+    let neg1: [u8; 5] = [0u8, 0u8, 0u8, 1u8, 0x80u8]
+    let r_neg1: Reader = Reader.new(neg1)
+    assert (try r_neg1.read_mpint()) is .Err(.InvalidMpintEncoding)
+
+    let neg2: [u8; 6] = [0u8, 0u8, 0u8, 2u8, 0xedu8, 0xccu8]
+    let r_neg2: Reader = Reader.new(neg2)
+    assert (try r_neg2.read_mpint()) is .Err(.InvalidMpintEncoding)
+
+    // Non-minimal zero: [0,0,0,1, 0x00]
+    let bad_zero: [u8; 5] = [0u8, 0u8, 0u8, 1u8, 0x00u8]
+    let r_bz: Reader = Reader.new(bad_zero)
+    assert (try r_bz.read_mpint()) is .Err(.InvalidMpintEncoding)
+
+    // Redundant leading zero before MSB==0: [0,0,0,2, 0x00, 0x01] and [0,0,0,2, 0x00, 0x7f]
+    let red1: [u8; 6] = [0u8, 0u8, 0u8, 2u8, 0x00u8, 0x01u8]
+    let r_red1: Reader = Reader.new(red1)
+    assert (try r_red1.read_mpint()) is .Err(.InvalidMpintEncoding)
+
+    let red2: [u8; 6] = [0u8, 0u8, 0u8, 2u8, 0x00u8, 0x7fu8]
+    let r_red2: Reader = Reader.new(red2)
+    assert (try r_red2.read_mpint()) is .Err(.InvalidMpintEncoding)
+
+    // Double leading zero before MSB==1: [0,0,0,3, 0x00, 0x00, 0x80]
+    let red3: [u8; 7] = [0u8, 0u8, 0u8, 3u8, 0x00u8, 0x00u8, 0x80u8]
+    let r_red3: Reader = Reader.new(red3)
+    assert (try r_red3.read_mpint()) is .Err(.InvalidMpintEncoding)
+
+    // Lenient mode normalizes redundant leading zeros while still rejecting negatives
+    let r_len: Reader = Reader.new(red3)
+    let norm: Mpint = r_len.read_mpint_lenient()?
+    assert norm == Mpint.from_u64(0x80u64)
+    let r_len_neg: Reader = Reader.new(neg1)
+    assert (try r_len_neg.read_mpint_lenient()) is .Err(.InvalidMpintEncoding)
+}
+
+test "RFC 4251 name-list roundtrip and invalid name rejection" {
+    let w: Writer = Writer.new()
+    w.write_name_list([])?
+    w.write_name_list(["zlib"])?
+    w.write_name_list(["zlib", "none", "chacha20-poly1305@openssh.com"])?
+    let r: Reader = Reader.new(w.as_bytes())
+
+    let l0: Vec<str> = r.read_name_list()?
+    assert l0.is_empty()
+    let l1: Vec<str> = r.read_name_list()?
+    assert l1.len() == 1u64 && l1[0u64] == "zlib"
+    let l2: Vec<str> = r.read_name_list()?
+    assert l2.len() == 3u64 && l2[0u64] == "zlib" && l2[1u64] == "none" && l2[2u64] == "chacha20-poly1305@openssh.com"
+    r.finish()?
+
+    // Invalid name-lists: leading comma, trailing comma, empty middle, space, non-ASCII
+    let bad_cases: [str; 5] = [",zlib", "zlib,", "a,,b", "a b", "zlib\n"]
+    for i in 0u64..5u64 {
+        let bw: Writer = Writer.new()
+        bw.write_str(bad_cases[i])?
+        let br: Reader = Reader.new(bw.as_bytes())
+        assert (try br.read_name_list()) is .Err(.InvalidNameList)
+    }
+}
+
+test "anti-DoS max_len and truncated wire prefix reject without allocation" {
+    // Huge 0xffff_ffff length prefix on a 4-byte buffer
+    let bomb: [u8; 4] = [0xffu8, 0xffu8, 0xffu8, 0xffu8]
+    let r1: Reader = Reader.new(bomb)
+    assert (try r1.read_bytes()) is .Err(.LengthOverflow { len: 0xffff_ffffu64, max: DEFAULT_MAX_LEN })
+
+    // Tight custom max_len
+    let small: [u8; 10] = [0u8, 0u8, 0u8, 6u8, 65u8, 66u8, 67u8, 68u8, 69u8, 70u8]
+    let r2: Reader = Reader.with_max_len(small, 4u64)
+    assert (try r2.read_bytes()) is .Err(.LengthOverflow { len: 6u64, max: 4u64 })
+
+    // Declared length > remaining bytes
+    let trunc: [u8; 6] = [0u8, 0u8, 0u8, 10u8, 65u8, 66u8]
+    let r3: Reader = Reader.new(trunc)
+    assert (try r3.read_bytes()) is .Err(.UnexpectedEof)
+
+    // Invalid UTF-8 string
+    let bad_utf8: [u8; 6] = [0u8, 0u8, 0u8, 2u8, 0xffu8, 0xfeu8]
+    let r4: Reader = Reader.new(bad_utf8)
+    assert (try r4.read_str()) is .Err(.InvalidUtf8 { .. })
+}
+
+test "Algorithm, EcdsaCurve, Cipher, and Kdf parsing and boundaries" {
+    assert Algorithm.parse("ssh-ed25519")? == .Ed25519
+    assert Algorithm.parse("ssh-rsa")? == Algorithm.rsa()
+    assert Algorithm.parse("rsa-sha2-256")? == Algorithm.rsa_sha2_256()
+    assert Algorithm.parse("rsa-sha2-512")? == Algorithm.rsa_sha2_512()
+    assert Algorithm.parse("ecdsa-sha2-nistp256")? == Algorithm.ecdsa_p256()
+    assert Algorithm.parse("ecdsa-sha2-nistp384")? == Algorithm.ecdsa_p384()
+    assert Algorithm.parse("ecdsa-sha2-nistp521")? == Algorithm.ecdsa_p521()
+    assert Algorithm.parse("ssh-dss")? == .Dsa
+    assert Algorithm.parse("sk-ssh-ed25519@openssh.com")? == .SkEd25519
+    assert Algorithm.parse("sk-ecdsa-sha2-nistp256@openssh.com")? == .SkEcdsaSha2NistP256
+    assert Algorithm.parse("name@example.com")? == .Other("name@example.com")
+    assert Algorithm.parse_cert("ssh-ed25519-cert-v01@openssh.com")? == .Ed25519
+    assert Algorithm.parse_cert("rsa-sha2-512-cert-v01@openssh.com")? == Algorithm.rsa_sha2_512()
+    assert Algorithm.parse_cert("name-cert-v01@example.com")? == .Other("name@example.com")
+    assert Algorithm.Other("name@example.com").cert_type_str() == "name-cert-v01@example.com"
+
+    // Cert string rejected by plain Algorithm.parse
+    assert (try Algorithm.parse("ssh-ed25519-cert-v01@openssh.com")) is .Err(.UnknownAlgorithm)
+    assert (try Algorithm.parse("unknown-no-at")) is .Err(.UnknownAlgorithm)
+
+    // Cipher metadata
+    assert Cipher.parse("none")?.block_size() == 8u64
+    assert Cipher.parse("aes256-ctr")?.block_size() == 16u64
+    assert Cipher.parse("aes256-gcm@openssh.com")?.has_tag()
+    assert Cipher.parse("chacha20-poly1305@openssh.com")?.has_tag()
+    assert !Cipher.parse("aes256-cbc")?.has_tag()
+    assert (try Cipher.parse("rot13")) is .Err(.UnknownCipher)
+
+    // KDF round boundary checks (0 and MAX+1 rejected; 1 and MAX accepted)
+    let w_bad0: Writer = Writer.new()
+    w_bad0.write_str("bcrypt")?
+    let m0: u64 = w_bad0.begin_prefixed()
+    w_bad0.write_bytes([1u8, 2u8, 3u8, 4u8])?
+    w_bad0.write_u32(0u32)
+    w_bad0.end_prefixed(m0)?
+    let r_bad0: Reader = Reader.new(w_bad0.as_bytes())
+    assert (try Kdf.decode(mut r_bad0)) is .Err(.InvalidKdfOptions)
+
+    let w_bad_hi: Writer = Writer.new()
+    w_bad_hi.write_str("bcrypt")?
+    let m1: u64 = w_bad_hi.begin_prefixed()
+    w_bad_hi.write_bytes([1u8, 2u8, 3u8, 4u8])?
+    w_bad_hi.write_u32(MAX_BCRYPT_ROUNDS + 1u32)
+    w_bad_hi.end_prefixed(m1)?
+    let r_bad_hi: Reader = Reader.new(w_bad_hi.as_bytes())
+    assert (try Kdf.decode(mut r_bad_hi)) is .Err(.InvalidKdfOptions)
+
+    // Non-empty `none` kdfoptions rejected
+    let w_none_bad: Writer = Writer.new()
+    w_none_bad.write_str("none")?
+    w_none_bad.write_bytes([0x78u8])?
+    let r_nb: Reader = Reader.new(w_none_bad.as_bytes())
+    assert (try Kdf.decode(mut r_nb)) is .Err(.InvalidKdfOptions)
+}

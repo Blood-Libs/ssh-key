@@ -1,0 +1,299 @@
+/// Conformance tests for `authorized_keys`, `known_hosts` (including real HMAC-SHA1
+/// `|1|<salt>|<hash>` verification, wildcards, `!negation`, and `[host]:port`), plus
+/// `std.Tape` property tests for lossless roundtrips and trap-free adversarial decoding.
+namespace ssh_key
+
+// Real upstream `authorized_keys` file (`RustCrypto/SSH` @ 5c890923)
+priv const FIX_AUTHORIZED_KEYS: str = """
+# Example authorized keys file
+#
+# Public keys consist of: options, keytype, base64-encoded key, comment
+
+# Public key with no options and no comment
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti
+
+# Public key which can only read the current date
+command="/usr/bin/date" ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHwf2HMM5TRXvo2SQJjsNkiDD5KqiiNjrGVv3UUh+mMT5RHxiRtOnlqvjhQtBq0VpmpCV/PwUdhOig4vkbqAcEc= user2@example.com
+
+# Public key which ensures a certain environment is set
+environment="PATH=/bin:/usr/bin" ssh-dss AAAAB3NzaC1kc3MAAACBANw9iSUO2UYhFMssjUgW46URqv8bBrDgHeF8HLBOWBvKuXF2Rx2J/XyhgX48SOLMuv0hcPaejlyLarabnF9F2V4dkpPpZSJ+7luHmxEjNxwhsdtg8UteXAWkeCzrQ6MvRJZHcDBjYh56KGvslbFnJsGLXlI4PQCyl6awNImwYGilAAAAFQCJGBU3hZf+QtP9Jh/nbfNlhFu7hwAAAIBHObOQioQVRm3HsVb7mOy3FVKhcLoLO3qoG9gTkd4KeuehtFAC3+rckiX7xSCnE/5BBKdL7VP9WRXac2Nlr9Pwl3e7zPut96wrCHt/TZX6vkfXKkbpUIj5zSqfvyNrWKaYJkfzwAQwrXNS1Hol676Ud/DDEn2oatdEhkS3beWHXAAAAIBgQqaz/YYTRMshzMzYcZ4lqgvgmA55y6v0h39e8HH2A5dwNS6sPUw2jyna+le0dceNRJifFld1J+WYM0vmquSr11DDavgEidOSaXwfMvPPPJqLmbzdtT16N+Gij9U9STQTHPQcQ3xnNNHgQAStzZJbhLOVbDDDo5BO7LMUALDfSA== user3@example.com
+
+# Public key which can only be used from certain source addresses and disallows X11 forwarding
+from="10.0.0.?,*.example.com",no-X11-forwarding ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC0WRHtxuxefSJhpIxGq4ibGFgwYnESPm8C3JFM88A1JJLoprenklrd7VJ+VH3Ov/bQwZwLyRU5dRmfR/SWTtIPWs7tToJVayKKDB+/qoXmM5ui/0CU2U4rCdQ6PdaCJdC7yFgpPL8WexjWN06+eSIKYz1AAXbx9rRv1iasslK/KUqtsqzVliagI6jl7FPO2GhRZMcso6LsZGgSxuYf/Lp0D/FcBU8GkeOo1Sx5xEt8H8bJcErtCe4Blb8JxcW6EXO3sReb4z+zcR07gumPgFITZ6hDA8sSNuvo/AlWg0IKTeZSwHHVknWdQqDJ0uczE837caBxyTZllDNIGkBjCIIOFzuTT76HfYc/7CTTGk07uaNkUFXKN79xDiFOX8JQ1ZZMZvGOTwWjuT9CqgdTvQRORbRWwOYv3MH8re9ykw3Ip6lrPifY7s6hOaAKry/nkGPMt40m1TdiW98MTIpooE7W+WXu96ax2l2OJvxX8QR7l+LFlKnkIEEJd/ItF1G22UmOjkVwNASTwza/hlY+8DoVvEmwum/nMgH2TwQT3bTQzF9s9DOJkH4d8p4Mw4gEDjNx0EgUFA91ysCAeUMQQyIvuR8HXXa+VcvhOOO5mmBcVhxJ3qUOJTyDBsT0932Zb4mNtkxdigoVxu+iiwk0vwtvKwGVDYdyMP5EAQeEIP1t0w== user4@example.com
+
+# Public key with a comment that contains multiple spaces
+ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBN76zuqnjypL54/w4763l7q1Sn3IBYHptJ5wcYfEWkzeNTvpexr05Z18m2yPT2SWRd1JJ8Aj5TYidG9MdSS5J78= hello world this is a long comment
+"""
+
+// Real upstream `known_hosts` file (`RustCrypto/SSH` @ 5c890923)
+priv const FIX_KNOWN_HOSTS: str = """
+# Example known_hosts file
+
+# Single simple patterned hostname with no comment in the key
+test.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti
+
+# Multiple hostnames with various patterns and a comment
+cvs.example.net,!test.example.???,[*.example.net]:999 ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHwf2HMM5TRXvo2SQJjsNkiDD5KqiiNjrGVv3UUh+mMT5RHxiRtOnlqvjhQtBq0VpmpCV/PwUdhOig4vkbqAcEc= example.com
+
+# A revoked, hashed hostname
+@revoked |1|JfKTdBh7rNbXkVAQCRp4OQoPfmI=|USECr3SWf1JUPsms5AqfD5QfxkM= ssh-dss AAAAB3NzaC1kc3MAAACBANw9iSUO2UYhFMssjUgW46URqv8bBrDgHeF8HLBOWBvKuXF2Rx2J/XyhgX48SOLMuv0hcPaejlyLarabnF9F2V4dkpPpZSJ+7luHmxEjNxwhsdtg8UteXAWkeCzrQ6MvRJZHcDBjYh56KGvslbFnJsGLXlI4PQCyl6awNImwYGilAAAAFQCJGBU3hZf+QtP9Jh/nbfNlhFu7hwAAAIBHObOQioQVRm3HsVb7mOy3FVKhcLoLO3qoG9gTkd4KeuehtFAC3+rckiX7xSCnE/5BBKdL7VP9WRXac2Nlr9Pwl3e7zPut96wrCHt/TZX6vkfXKkbpUIj5zSqfvyNrWKaYJkfzwAQwrXNS1Hol676Ud/DDEn2oatdEhkS3beWHXAAAAIBgQqaz/YYTRMshzMzYcZ4lqgvgmA55y6v0h39e8HH2A5dwNS6sPUw2jyna+le0dceNRJifFld1J+WYM0vmquSr11DDavgEidOSaXwfMvPPPJqLmbzdtT16N+Gij9U9STQTHPQcQ3xnNNHgQAStzZJbhLOVbDDDo5BO7LMUALDfSA==
+
+# A certificate authority with a comment
+@cert-authority *.example.com ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC0WRHtxuxefSJhpIxGq4ibGFgwYnESPm8C3JFM88A1JJLoprenklrd7VJ+VH3Ov/bQwZwLyRU5dRmfR/SWTtIPWs7tToJVayKKDB+/qoXmM5ui/0CU2U4rCdQ6PdaCJdC7yFgpPL8WexjWN06+eSIKYz1AAXbx9rRv1iasslK/KUqtsqzVliagI6jl7FPO2GhRZMcso6LsZGgSxuYf/Lp0D/FcBU8GkeOo1Sx5xEt8H8bJcErtCe4Blb8JxcW6EXO3sReb4z+zcR07gumPgFITZ6hDA8sSNuvo/AlWg0IKTeZSwHHVknWdQqDJ0uczE837caBxyTZllDNIGkBjCIIOFzuTT76HfYc/7CTTGk07uaNkUFXKN79xDiFOX8JQ1ZZMZvGOTwWjuT9CqgdTvQRORbRWwOYv3MH8re9ykw3Ip6lrPifY7s6hOaAKry/nkGPMt40m1TdiW98MTIpooE7W+WXu96ax2l2OJvxX8QR7l+LFlKnkIEEJd/ItF1G22UmOjkVwNASTwza/hlY+8DoVvEmwum/nMgH2TwQT3bTQzF9s9DOJkH4d8p4Mw4gEDjNx0EgUFA91ysCAeUMQQyIvuR8HXXa+VcvhOOO5mmBcVhxJ3qUOJTyDBsT0932Zb4mNtkxdigoVxu+iiwk0vwtvKwGVDYdyMP5EAQeEIP1t0w== authority@example.com
+"""
+
+priv const SAMPLE_ED25519_KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti"
+
+// ---------------------------------------------------------------------------
+// authorized_keys tests
+// ---------------------------------------------------------------------------
+
+test "parse and roundtrip upstream authorized_keys file" {
+    let entries: Vec<AuthorizedKeyEntry> = parse_authorized_keys(FIX_AUTHORIZED_KEYS)?
+    assert entries.len() == 5u64
+
+    // Entry 0: bare key, no options, no comment
+    assert entries[0u64].options.is_empty()
+    assert entries[0u64].public_key.algorithm() == .Ed25519
+    assert entries[0u64].public_key.comment == ""
+
+    // Entry 1: command="/usr/bin/date"
+    assert entries[1u64].options.len() == 1u64
+    assert entries[1u64].get_option("command") == .Some("/usr/bin/date")
+    assert entries[1u64].public_key.comment == "user2@example.com"
+
+    // Entry 2: environment="PATH=/bin:/usr/bin"
+    assert entries[2u64].get_option("environment") == .Some("PATH=/bin:/usr/bin")
+    assert entries[2u64].public_key.algorithm() == .Dsa
+    assert entries[2u64].public_key.comment == "user3@example.com"
+
+    // Entry 3: from="10.0.0.?,*.example.com",no-X11-forwarding
+    assert entries[3u64].options.len() == 2u64
+    assert entries[3u64].get_option("from") == .Some("10.0.0.?,*.example.com")
+    assert entries[3u64].has_flag("no-X11-forwarding")
+    assert entries[3u64].has_flag("no-x11-forwarding") // case-insensitive
+    assert entries[3u64].public_key.algorithm() == Algorithm.rsa()
+
+    // Entry 4: multi-space comment without options
+    assert entries[4u64].options.is_empty()
+    assert entries[4u64].public_key.comment == "hello world this is a long comment"
+
+    // Multi-line format -> reparse roundtrip
+    let serialized: str = format_authorized_keys(entries.view_of())?
+    let reparsed: Vec<AuthorizedKeyEntry> = parse_authorized_keys(serialized)?
+    assert reparsed == entries
+}
+
+test "authorized_keys handles complex options: escaped quotes, spaces in command, all standard flags" {
+    let line: str = r#"restrict,cert-authority,no-port-forwarding,no-X11-forwarding,no-agent-forwarding,no-pty,command="/usr/bin/git-shell -c \"echo \\\"hi\\\"\"",environment="A=1",environment="B=2",principals="alice,bob" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti ops@prod"#
+    let e: AuthorizedKeyEntry = AuthorizedKeyEntry.parse(line)?
+    assert e.has_flag("restrict")
+    assert e.has_flag("cert-authority")
+    assert e.has_flag("no-port-forwarding")
+    assert e.has_flag("no-X11-forwarding")
+    assert e.has_flag("no-agent-forwarding")
+    assert e.has_flag("no-pty")
+    assert e.get_option("command") == .Some(r#"/usr/bin/git-shell -c "echo \"hi\"""#)
+    assert e.get_option("principals") == .Some("alice,bob")
+    let envs: Vec<str> = e.get_options("environment")
+    assert envs.len() == 2u64 && envs[0u64] == "A=1" && envs[1u64] == "B=2"
+    assert e.public_key.comment == "ops@prod"
+
+    // Roundtrip line serialization preserves escaped quotes & backslashes losslessly
+    let re_line: str = e.to_line()?
+    assert re_line == line
+    assert AuthorizedKeyEntry.parse(re_line)? == e
+
+    // Malformed authorized_keys lines rejected
+    assert (try AuthorizedKeyEntry.parse("command=\"unclosed ssh-ed25519 AAAA")) is .Err(.InvalidAuthorizedKeysEntry)
+    assert (try AuthorizedKeyEntry.parse("no-pty, ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti")) is .Err(.InvalidAuthorizedKeysEntry)
+    assert (try AuthorizedKeyEntry.parse("only-options-no-key")) is .Err(.InvalidAuthorizedKeysEntry)
+}
+
+// ---------------------------------------------------------------------------
+// known_hosts tests
+// ---------------------------------------------------------------------------
+
+test "parse and roundtrip upstream known_hosts file with markers, wildcards, negation, and hashed host" {
+    let entries: Vec<KnownHostEntry> = parse_known_hosts(FIX_KNOWN_HOSTS)?
+    assert entries.len() == 4u64
+
+    // Entry 0: plain host
+    assert entries[0u64].marker.is_none()
+    assert entries[0u64].matches_host("test.example.com")
+    assert entries[0u64].matches_host("TEST.EXAMPLE.COM") // case-insensitive
+    assert !entries[0u64].matches_host("other.example.com")
+
+    // Entry 1: cvs.example.net,!test.example.???,[*.example.net]:999
+    assert entries[1u64].marker.is_none()
+    assert entries[1u64].matches_host("cvs.example.net")
+    assert entries[1u64].matches_host("[sub.example.net]:999")
+    assert entries[1u64].matches_host_port("sub.example.net", 999u16)
+    assert !entries[1u64].matches_host_port("sub.example.net", 22u16)
+    assert !entries[1u64].matches_host("test.example.net")
+    assert entries[1u64].public_key.comment == "example.com"
+
+    // Entry 2: @revoked |1|JfKTdBh7rNbXkVAQCRp4OQoPfmI=|USECr3SWf1JUPsms5AqfD5QfxkM=
+    assert entries[2u64].is_revoked()
+    if entries[2u64].host_patterns is .Hashed { salt, hash } {
+        assert salt.len() == 20u64
+        assert salt[0u64] == 37u8 && salt[19u64] == 98u8
+        assert hash[0u64] == 81u8 && hash[19u64] == 67u8
+    } else {
+        assert false
+    }
+
+    // Entry 3: @cert-authority *.example.com
+    assert entries[3u64].is_cert_authority()
+    assert entries[3u64].matches_host("api.example.com")
+    assert entries[3u64].matches_host("a.b.example.com")
+    assert !entries[3u64].matches_host("example.com")
+    assert entries[3u64].public_key.comment == "authority@example.com"
+
+    // Lossless file roundtrip
+    let serialized: str = format_known_hosts(entries.view_of())?
+    let reparsed: Vec<KnownHostEntry> = parse_known_hosts(serialized)?
+    assert reparsed == entries
+}
+
+test "known_hosts HMAC-SHA1 |1| hashed hostname verification, negation priority, tabs, and error cases" {
+    // Independently verified HMAC-SHA1 vectors (salt = 1..=20)
+    let line_ex: str = "|1|AQIDBAUGBwgJCgsMDQ4PEBESExQ=|qvtG0DaqrsqPDhV2Ni+wmYohchA= ${SAMPLE_ED25519_KEY}"
+    let e_ex: KnownHostEntry = KnownHostEntry.parse(line_ex)?
+    assert e_ex.matches_host("example.com")
+    assert e_ex.matches_host_port("example.com", 22u16)
+    assert !e_ex.matches_host("example.org")
+    assert !e_ex.matches_host_port("example.com", 2222u16)
+
+    // Hashed non-default port `[192.0.2.1]:2222`
+    let line_port: str = "|1|AQIDBAUGBwgJCgsMDQ4PEBESExQ=|mD/WeVX+U1Bzat2eb7ELjtCzucY= ${SAMPLE_ED25519_KEY}"
+    let e_port: KnownHostEntry = KnownHostEntry.parse(line_port)?
+    assert e_port.matches_host("[192.0.2.1]:2222")
+    assert e_port.matches_host_port("192.0.2.1", 2222u16)
+    assert !e_port.matches_host_port("192.0.2.1", 22u16)
+
+    // Negation overrides positive wildcard match regardless of order
+    let neg_line: str = "*.example.com,!bastion.example.com ${SAMPLE_ED25519_KEY}"
+    let e_neg: KnownHostEntry = KnownHostEntry.parse(neg_line)?
+    assert e_neg.matches_host("web.example.com")
+    assert !e_neg.matches_host("bastion.example.com")
+
+    // Tab-separated and leading-whitespace lines (upstream parity)
+    let tab_line: str = "   @revoked\tcvs.example.net\t${SAMPLE_ED25519_KEY}"
+    let e_tab: KnownHostEntry = KnownHostEntry.parse(tab_line)?
+    assert e_tab.is_revoked()
+    assert e_tab.matches_host("cvs.example.net")
+
+    // ReDoS-safe pathological glob finishes immediately
+    assert !glob_match("**********b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+    assert glob_match("a*b?d*f", "axxxbcdzzzef")
+
+    // Invalid known_hosts entries rejected
+    let bad_marker: str = "@gibberish host.com ${SAMPLE_ED25519_KEY}"
+    assert (try KnownHostEntry.parse(bad_marker)) is .Err(.InvalidKnownHostsEntry)
+    assert (try HostPatterns.parse("")) is .Err(.InvalidHostPattern)
+    assert (try HostPatterns.parse("|2|AQID|AQID")) is .Err(.InvalidHostPattern)
+    assert (try HostPatterns.parse("!|1|AQIDBAUGBwgJCgsMDQ4PEBESExQ=|qvtG0DaqrsqPDhV2Ni+wmYohchA=")) is .Err(.InvalidHostPattern)
+    assert (try HostPatterns.parse("a,,b")) is .Err(.InvalidHostPattern)
+}
+
+// ---------------------------------------------------------------------------
+// Property tests using std.Tape
+// ---------------------------------------------------------------------------
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+test "property: arbitrary wire bytes never trap on PublicKey, Certificate, PrivateKey, Signature, Mpint" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..24u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 128u64)
+        let s: [u8] = raw.view_of()
+        let r1: Result<PublicKey, SshError> = try PublicKey.from_bytes(s)
+        let r2: Result<Certificate, SshError> = try Certificate.from_bytes(s)
+        let r3: Result<PrivateKey, SshError> = try PrivateKey.from_bytes(s)
+        let r4: Result<Signature, SshError> = try Signature.from_bytes(s)
+        let rd: Reader = Reader.new(s)
+        let r5: Result<Mpint, SshError> = try rd.read_mpint()
+        assert r1.is_ok() || r1.is_err()
+        assert r2.is_ok() || r2.is_err()
+        assert r3.is_ok() || r3.is_err()
+        assert r4.is_ok() || r4.is_err()
+        assert r5.is_ok() || r5.is_err()
+    }
+}
+
+test "property: arbitrary Mpint and wire primitives roundtrip canonically" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..16u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 40u64)
+        let m: Mpint = Mpint.from_bytes(raw.view_of())?
+        let v32: u32 = t.pick(0x1_0000_0000u64).to_u32()
+        let v64: u64 = (t.pick(0x1_0000_0000u64) << 32u64) | t.pick(0x1_0000_0000u64)
+        let flag: bool = t.pick(2u64) == 1u64
+
+        let w: Writer = Writer.with_capacity(96u64)
+        w.write_bool(flag)
+        w.write_u32(v32)
+        w.write_u64(v64)
+        w.write_mpint(m)?
+        assert w.len() == 1u64 + 4u64 + 8u64 + m.encoded_len()
+
+        let r: Reader = Reader.new(w.as_bytes())
+        assert r.read_bool_strict()? == flag
+        assert r.read_u32()? == v32
+        assert r.read_u64()? == v64
+        assert r.read_mpint()? == m
+        r.finish()?
+    }
+}
+
+test "property: arbitrary Ed25519 keypairs roundtrip PrivateKey PEM, PublicKey OpenSSH & Fingerprints" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..6u64 {
+        let sk: [u8; 32] = [0u8; 32]
+        for i in 0u64..32u64 {
+            sk[i] = t.pick(256u64).to_u8()
+        }
+        let kp: Ed25519Keypair = Ed25519Keypair.from_seed(sk)
+        assert kp.verify_seed()
+        let priv_k: PrivateKey = PrivateKey.new(.Ed25519(kp), "prop@test")?
+        let pem: str = priv_k.to_openssh()?
+        let reparsed_priv: PrivateKey = PrivateKey.from_openssh(pem)?
+        assert reparsed_priv == priv_k
+
+        let pub_txt: str = priv_k.public_key.to_openssh()?
+        let reparsed_pub: PublicKey = PublicKey.from_openssh(pub_txt)?
+        assert reparsed_pub == priv_k.public_key
+
+        let fp256: Fingerprint = reparsed_pub.fingerprint_sha256()?
+        let fpmd5: Fingerprint = reparsed_pub.fingerprint_md5()?
+        assert Fingerprint.parse(fp256.to_str())? == fp256
+        assert Fingerprint.parse(fpmd5.to_str())? == fpmd5
+    }
+}
+
+test "property: arbitrary hashed known_hosts entries roundtrip and verify via HMAC-SHA1" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    for _ in 0u64..12u64 {
+        let salt: [u8; 20] = [0u8; 20]
+        for i in 0u64..20u64 {
+            salt[i] = t.pick(256u64).to_u8()
+        }
+        let suffix: u64 = t.pick(10000u64)
+        let host: str = "node-${suffix}.example.org"
+        let other: str = "other-${suffix}.example.org"
+        let hp: HostPatterns = HostPatterns.hash_hostname(host, salt)
+        let encoded: str = hp.to_str()
+        let parsed: HostPatterns = HostPatterns.parse(encoded)?
+        assert parsed == hp
+        assert parsed.matches_host(host)
+        assert !parsed.matches_host(other)
+    }
+}

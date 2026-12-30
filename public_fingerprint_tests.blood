@@ -1,0 +1,240 @@
+/// Conformance tests for OpenSSH public keys and SHA-256 / MD5 / SHA-512 fingerprints,
+/// porting every real public-key vector from `RustCrypto/SSH` (`ssh-key/tests/examples/*.pub`)
+/// plus `@budget(max_heap_allocs: 0)` proofs for zero-alloc fingerprint hashing.
+namespace ssh_key
+
+// Real upstream OpenSSH public key fixtures (`RustCrypto/SSH` @ 5c890923)
+priv const FIX_ED25519_PUB: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti user@example.com"
+priv const FIX_ECDSA_P256_PUB: str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHwf2HMM5TRXvo2SQJjsNkiDD5KqiiNjrGVv3UUh+mMT5RHxiRtOnlqvjhQtBq0VpmpCV/PwUdhOig4vkbqAcEc= user@example.com"
+priv const FIX_ECDSA_P384_PUB: str = "ecdsa-sha2-nistp384 AAAAE2VjZHNhLXNoYTItbmlzdHAzODQAAAAIbmlzdHAzODQAAABhBC5ugtxUB/EEoREXx8BbGZPDzrPbJfrmi6FpUCpP+TldmtNrVD6AFP8V1wjiHwn1hapt+tV1t5uUNBi4YZjZvNmwf/+TmbFdQ9NO+usuVrezPP+ICyQrPgtYr5bHWEHsQQ== user@example.com"
+priv const FIX_ECDSA_P521_PUB: str = "ecdsa-sha2-nistp521 AAAAE2VjZHNhLXNoYTItbmlzdHA1MjEAAAAIbmlzdHA1MjEAAACFBAFhNpNPGSsj2WH79EyBhBZgAs6ix9GLIK0BjQRu8GjT6CUP1OnxfKZpOoVUwyaabZ9XYqL5osuHl9SyAd5CHT3MWAEDy5R6hYu3eD34Y/gpUdlvkaeSXX4rqtJuR+Py+lsHyCcoSKRCO3UNetK4tpLWbd7K7FOFCGsf0baCyikciNY3Yg== user@example.com"
+priv const FIX_RSA_3072_PUB: str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABgQCmjkeMm8k3JkNrf16eb5pG4bc77B6Mt3VN4saltsRV8vASpyWa/PlBgdaeldOaNJ5NK0gqU3KyiUNzHbdcc8572e7IUBDJS/rlaWARiSL4aos2VbNX0k56Z5zYp9m/bq5m9/mlb+PQkNBjIhimgpYNiq2TwBiYeA6tLb79cPtHA0cX5BLk/a5oUpLsiR4kI/f+Q98vVDKasKXXVh5YLkLobrruDB6er2A9fOcIUF0O4JCRLh/Dc161gE3fQrYTMQenbppZzfxrZfQ8YwLPvKjnqm+XRX+pbTtaJuj0EgTSzUK+EZxoSw8CNwiZpxrjwecTMVQ8w/srQmh4ABGuTqk0wP8HcI7hg+fpBv7kiejh5X/Oehxt+Puu85u9GVXb1a0av/vhJvUCBcuISvCA/z1wVJ0xdLhb1/ZiTDdTzyNbZQ0OQijzK+e1SlkNhp+3eGVZu3pNZvnTppwIXv3wg6kV1HodkWGgh1ayY7Buc52Z8okDYqvJat5CzOj5OaQNr/k= user@example.com"
+priv const FIX_RSA_4096_PUB: str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAACAQC0WRHtxuxefSJhpIxGq4ibGFgwYnESPm8C3JFM88A1JJLoprenklrd7VJ+VH3Ov/bQwZwLyRU5dRmfR/SWTtIPWs7tToJVayKKDB+/qoXmM5ui/0CU2U4rCdQ6PdaCJdC7yFgpPL8WexjWN06+eSIKYz1AAXbx9rRv1iasslK/KUqtsqzVliagI6jl7FPO2GhRZMcso6LsZGgSxuYf/Lp0D/FcBU8GkeOo1Sx5xEt8H8bJcErtCe4Blb8JxcW6EXO3sReb4z+zcR07gumPgFITZ6hDA8sSNuvo/AlWg0IKTeZSwHHVknWdQqDJ0uczE837caBxyTZllDNIGkBjCIIOFzuTT76HfYc/7CTTGk07uaNkUFXKN79xDiFOX8JQ1ZZMZvGOTwWjuT9CqgdTvQRORbRWwOYv3MH8re9ykw3Ip6lrPifY7s6hOaAKry/nkGPMt40m1TdiW98MTIpooE7W+WXu96ax2l2OJvxX8QR7l+LFlKnkIEEJd/ItF1G22UmOjkVwNASTwza/hlY+8DoVvEmwum/nMgH2TwQT3bTQzF9s9DOJkH4d8p4Mw4gEDjNx0EgUFA91ysCAeUMQQyIvuR8HXXa+VcvhOOO5mmBcVhxJ3qUOJTyDBsT0932Zb4mNtkxdigoVxu+iiwk0vwtvKwGVDYdyMP5EAQeEIP1t0w== user@example.com"
+priv const FIX_DSA_1024_PUB: str = "ssh-dss AAAAB3NzaC1kc3MAAACBANw9iSUO2UYhFMssjUgW46URqv8bBrDgHeF8HLBOWBvKuXF2Rx2J/XyhgX48SOLMuv0hcPaejlyLarabnF9F2V4dkpPpZSJ+7luHmxEjNxwhsdtg8UteXAWkeCzrQ6MvRJZHcDBjYh56KGvslbFnJsGLXlI4PQCyl6awNImwYGilAAAAFQCJGBU3hZf+QtP9Jh/nbfNlhFu7hwAAAIBHObOQioQVRm3HsVb7mOy3FVKhcLoLO3qoG9gTkd4KeuehtFAC3+rckiX7xSCnE/5BBKdL7VP9WRXac2Nlr9Pwl3e7zPut96wrCHt/TZX6vkfXKkbpUIj5zSqfvyNrWKaYJkfzwAQwrXNS1Hol676Ud/DDEn2oatdEhkS3beWHXAAAAIBgQqaz/YYTRMshzMzYcZ4lqgvgmA55y6v0h39e8HH2A5dwNS6sPUw2jyna+le0dceNRJifFld1J+WYM0vmquSr11DDavgEidOSaXwfMvPPPJqLmbzdtT16N+Gij9U9STQTHPQcQ3xnNNHgQAStzZJbhLOVbDDDo5BO7LMUALDfSA== user@example.com"
+priv const FIX_SK_ED25519_PUB: str = "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAICFo/k5LU8863u66YC9eUO2170QduohPURkQnbLa/dczAAAABHNzaDo= user@example.com"
+priv const FIX_SK_ECDSA_P256_PUB: str = "sk-ecdsa-sha2-nistp256@openssh.com AAAAInNrLWVjZHNhLXNoYTItbmlzdHAyNTZAb3BlbnNzaC5jb20AAAAIbmlzdHAyNTYAAABBBIELQJ2DgvaX1yQlKFokfWM2suuaCFI2qp0eJodHyg6O4ifxc3XpRKd1OS8dNYQtE/YjdXSrA+AOnMF5ns2Nkx4AAAAEc3NoOg== user@example.com"
+priv const FIX_OPAQUE_PUB: str = "name@example.com AAAAEG5hbWVAZXhhbXBsZS5jb20AAAAgiI8k7het/tAJHmfkhfuYRM/tYHLKwdBjkOQAX1AVtE8= comment@example.com"
+
+// ---------------------------------------------------------------------------
+// Zero-allocation fingerprint proof under @budget(max_heap_allocs: 0)
+// ---------------------------------------------------------------------------
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_fingerprint_probe(wire: [u8], expected_sha: [u8; 32]) -> bool {
+    let sha: [u8; 32] = fingerprint_sha256_bytes(wire)
+    let md5: [u8; 16] = fingerprint_md5_bytes(wire)
+    let fp1: Fingerprint = Fingerprint.from_wire_sha256(wire)
+    let fp2: Fingerprint = .Sha256(expected_sha)
+    let md5_buf: [u8; 51] = [0u8; 51]
+    let written: u64 = format_md5_fingerprint_into(md5, mut md5_buf)
+    written == 51u64 && fp1.ct_eq(fp2) && std.crypto.ct_eq_fixed(sha, expected_sha)
+}
+
+test "fingerprint_sha256_bytes and MD5 formatting pass @budget(max_heap_allocs: 0)" {
+    let pk: PublicKey = PublicKey.from_openssh(FIX_ED25519_PUB)?
+    let wire: Vec<u8> = pk.to_bytes()?
+    let fp: Fingerprint = Fingerprint.parse("SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ")?
+    let .Some(expected_sha) = fp.sha256_bytes() else { assert false; return }
+    assert zero_alloc_fingerprint_probe(wire.view_of(), expected_sha)
+}
+
+test "decode Ed25519 public key, exact key bytes, SHA-256 & MD5 fingerprints, roundtrip" {
+    let pk: PublicKey = PublicKey.from_openssh(FIX_ED25519_PUB)?
+    assert pk.algorithm() == .Ed25519
+    assert pk.comment == "user@example.com"
+    if pk.key_data is .Ed25519(k) {
+        assert std.enc.hex_str_in(k.bytes, .Lower) == "b33eaef37ea2df7caa010defdea34e241f65f1b529a4f43ed14327f5c54aab62"
+    } else {
+        assert false
+    }
+    assert pk.fingerprint_sha256()?.to_str() == "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ"
+    assert pk.fingerprint_md5()?.to_str() == "MD5:ae:6f:ba:1b:70:2c:ae:c7:5c:ab:6e:4d:5e:d4:c7:23"
+    assert pk.to_openssh()? == FIX_ED25519_PUB
+    let wire: Vec<u8> = pk.to_bytes()?
+    let from_wire: PublicKey = PublicKey.from_bytes(wire.view_of())?
+    assert from_wire.key_data == pk.key_data
+    assert from_wire.comment == ""
+}
+
+test "decode ECDSA P-256, P-384, P-521 public keys with exact SEC1 lengths & fingerprints" {
+    // P-256 (65 bytes)
+    let p256: PublicKey = PublicKey.from_openssh(FIX_ECDSA_P256_PUB)?
+    assert p256.algorithm() == Algorithm.ecdsa_p256()
+    if p256.key_data is .Ecdsa(k) {
+        assert k.curve == .NistP256
+        assert k.as_sec1_bytes().len() == 65u64
+        assert k.as_sec1_bytes()[0u64] == 0x04u8
+        assert k.x_bytes().len() == 32u64
+        assert k.y_bytes().len() == 32u64
+    } else {
+        assert false
+    }
+    assert p256.fingerprint_sha256()?.to_str() == "SHA256:JQ6FV0rf7qqJHZqIj4zNH8eV0oB8KLKh9Pph3FTD98g"
+    assert p256.fingerprint_md5()?.to_str() == "MD5:02:24:b6:70:00:71:04:22:6e:84:c2:87:fa:cc:1c:ff"
+    assert p256.to_openssh()? == FIX_ECDSA_P256_PUB
+
+    // P-384 (97 bytes)
+    let p384: PublicKey = PublicKey.from_openssh(FIX_ECDSA_P384_PUB)?
+    assert p384.algorithm() == Algorithm.ecdsa_p384()
+    if p384.key_data is .Ecdsa(k) {
+        assert k.curve == .NistP384
+        assert k.as_sec1_bytes().len() == 97u64
+        assert k.x_bytes().len() == 48u64 && k.y_bytes().len() == 48u64
+    } else {
+        assert false
+    }
+    assert p384.fingerprint_sha256()?.to_str() == "SHA256:nkGE8oV7pHvOiPKHtQRs67WUPiVLRxbNu//gV/k4Vjw"
+    assert p384.fingerprint_md5()?.to_str() == "MD5:36:80:0c:ee:e9:06:02:2b:46:7c:cd:53:9a:8f:53:7b"
+    assert p384.to_openssh()? == FIX_ECDSA_P384_PUB
+
+    // P-521 (133 bytes)
+    let p521: PublicKey = PublicKey.from_openssh(FIX_ECDSA_P521_PUB)?
+    assert p521.algorithm() == Algorithm.ecdsa_p521()
+    if p521.key_data is .Ecdsa(k) {
+        assert k.curve == .NistP521
+        assert k.as_sec1_bytes().len() == 133u64
+        assert k.x_bytes().len() == 66u64 && k.y_bytes().len() == 66u64
+    } else {
+        assert false
+    }
+    assert p521.fingerprint_sha256()?.to_str() == "SHA256:l3AUUMK6Q2BbuiqvMx2fs97f8LUYq7sWCAx7q5m3S6M"
+    assert p521.fingerprint_md5()?.to_str() == "MD5:bf:0f:52:31:69:59:ee:9c:53:60:25:b7:8c:20:4d:34"
+    assert p521.to_openssh()? == FIX_ECDSA_P521_PUB
+}
+
+test "decode RSA 3072, RSA 4096, DSA 1024, SK-Ed25519, SK-ECDSA-P256, and Opaque public keys" {
+    let rsa3: PublicKey = PublicKey.from_openssh(FIX_RSA_3072_PUB)?
+    assert rsa3.algorithm() == Algorithm.rsa()
+    if rsa3.key_data is .Rsa(k) {
+        assert k.key_bits() == 3072u64
+        assert k.e == Mpint.from_u64(65537u64)
+    } else {
+        assert false
+    }
+    assert rsa3.fingerprint_sha256()?.to_str() == "SHA256:Fmxts/GcV77PakFnf1Ueki5mpU4ZjUQWGRjZGAo3n/I"
+    assert rsa3.fingerprint_md5()?.to_str() == "MD5:70:d6:f8:c5:4b:5f:cd:88:1d:6c:21:5d:8e:26:49:2e"
+    assert rsa3.to_openssh()? == FIX_RSA_3072_PUB
+
+    let rsa4: PublicKey = PublicKey.from_openssh(FIX_RSA_4096_PUB)?
+    if rsa4.key_data is .Rsa(k) {
+        assert k.key_bits() == 4096u64
+        assert k.e == Mpint.from_u64(65537u64)
+    } else {
+        assert false
+    }
+    assert rsa4.fingerprint_sha256()?.to_str() == "SHA256:FKAyeywtQNZLl1YTzIzCV/ThadBlnWMaD7jHQYDseEY"
+    assert rsa4.fingerprint_md5()?.to_str() == "MD5:11:d7:6b:a0:9a:e3:20:60:ba:f4:d8:5e:64:c3:75:6d"
+    assert rsa4.to_openssh()? == FIX_RSA_4096_PUB
+
+    let dsa: PublicKey = PublicKey.from_openssh(FIX_DSA_1024_PUB)?
+    assert dsa.algorithm() == .Dsa
+    if dsa.key_data is .Dsa(k) {
+        assert k.q.to_hex_lower() == "891815378597fe42d3fd261fe76df365845bbb87"
+    } else {
+        assert false
+    }
+    assert dsa.fingerprint_sha256()?.to_str() == "SHA256:Nh0Me49Zh9fDw/VYUfq43IJmI1T+XrjiYONPND8GzaM"
+    assert dsa.fingerprint_md5()?.to_str() == "MD5:00:1d:ec:3b:94:cd:d7:80:a5:9c:14:be:03:9d:ea:da"
+    assert dsa.to_openssh()? == FIX_DSA_1024_PUB
+
+    let sk_ed: PublicKey = PublicKey.from_openssh(FIX_SK_ED25519_PUB)?
+    assert sk_ed.algorithm() == .SkEd25519
+    if sk_ed.key_data is .SkEd25519(k) {
+        assert k.application == "ssh:"
+        assert std.enc.hex_str_in(k.public_key.bytes, .Lower) == "2168fe4e4b53cf3adeeeba602f5e50edb5ef441dba884f5119109db2dafdd733"
+    } else {
+        assert false
+    }
+    assert sk_ed.fingerprint_sha256()?.to_str() == "SHA256:6WZVJ44bqhAWLVP4Ns0TDkoSQSsZo/h2K+mEvOaNFbw"
+    assert sk_ed.fingerprint_md5()?.to_str() == "MD5:82:72:2d:96:a2:2c:45:34:0d:1a:21:f3:9a:e7:69:35"
+    assert sk_ed.to_openssh()? == FIX_SK_ED25519_PUB
+
+    let sk_ec: PublicKey = PublicKey.from_openssh(FIX_SK_ECDSA_P256_PUB)?
+    assert sk_ec.algorithm() == .SkEcdsaSha2NistP256
+    if sk_ec.key_data is .SkEcdsaSha2NistP256(k) {
+        assert k.application == "ssh:"
+        assert k.ec_point.len() == 65u64 && k.ec_point[0u64] == 0x04u8
+    } else {
+        assert false
+    }
+    assert sk_ec.fingerprint_sha256()?.to_str() == "SHA256:UINe2WXFh3SiqwLxsBv34fBO2ei+g7uOeJJXVEK95iE"
+    assert sk_ec.fingerprint_md5()?.to_str() == "MD5:1e:cd:f3:cd:99:68:3f:38:15:84:de:df:bb:c5:c1:75"
+    assert sk_ec.to_openssh()? == FIX_SK_ECDSA_P256_PUB
+
+    let op: PublicKey = PublicKey.from_openssh(FIX_OPAQUE_PUB)?
+    assert op.algorithm() == .Other("name@example.com")
+    assert op.comment == "comment@example.com"
+    assert op.fingerprint_sha256()?.to_str() == "SHA256:8GV7v5qOHG9invseKCx0NVwFocNL0MwdyRC9bfjTFGs"
+    assert op.to_openssh()? == FIX_OPAQUE_PUB
+}
+
+test "public key strict size, SEC1 tag, zero component, and algorithm mismatch rejections" {
+    // Ed25519 31 bytes and 33 bytes rejected
+    let w31: Writer = Writer.new()
+    w31.write_str("ssh-ed25519")?
+    w31.write_bytes([1u8; 31])?
+    assert (try PublicKey.from_bytes(w31.as_bytes())) is .Err(.InvalidKeyLength { expected: 32u64, found: 31u64 })
+
+    let w33: Writer = Writer.new()
+    w33.write_str("ssh-ed25519")?
+    w33.write_bytes([1u8; 33])?
+    assert (try PublicKey.from_bytes(w33.as_bytes())) is .Err(.InvalidKeyLength { expected: 32u64, found: 33u64 })
+
+    // ECDSA P-256 wrong tag (0x02 compressed) and wrong length (64 bytes)
+    let bad_tag: [u8; 65] = [0x02u8; 65]
+    assert (try EcdsaPublicKey.from_sec1_bytes(.NistP256, bad_tag)) is .Err(.InvalidSec1Point)
+    let bad_len: [u8; 64] = [0x04u8; 64]
+    assert (try EcdsaPublicKey.from_sec1_bytes(.NistP256, bad_len)) is .Err(.InvalidKeyLength { expected: 65u64, found: 64u64 })
+
+    // ECDSA P-521 top byte > 0x01 invalid
+    let bad_p521: [u8; 133] = [0u8; 133]
+    bad_p521[0u64] = 0x04u8
+    bad_p521[1u64] = 0x02u8
+    assert (try EcdsaPublicKey.from_sec1_bytes(.NistP521, bad_p521)) is .Err(.InvalidSec1Point)
+
+    // Zero RSA components rejected
+    let w_rsa_zero: Writer = Writer.new()
+    w_rsa_zero.write_str("ssh-rsa")?
+    w_rsa_zero.write_u32(0u32)
+    w_rsa_zero.write_u32(0u32)
+    assert (try PublicKey.from_bytes(w_rsa_zero.as_bytes())) is .Err(.InvalidKeyComponent)
+
+    // Outer vs inner algorithm mismatch rejected
+    let mismatched: str = "ssh-rsa AAAAC3NzaC1lZDI1NTE5AAAAILM+rvN+ot98qgEN796jTiQfZfG1KaT0PtFDJ/XFSqti user@example.com"
+    assert (try PublicKey.from_openssh(mismatched)) is .Err(.AlgorithmMismatch)
+
+    // Trailing wire byte rejected
+    let pk: PublicKey = PublicKey.from_openssh(FIX_ED25519_PUB)?
+    let wire: Vec<u8> = pk.to_bytes()?
+    wire.push(0x00u8)
+    assert (try PublicKey.from_bytes(wire.view_of())) is .Err(.TrailingData { remaining: 1u64 })
+}
+
+test "Fingerprint parse, format, constant-time equality, and malformed rejection" {
+    let sha: Fingerprint = Fingerprint.parse("SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ")?
+    assert sha.is_sha256()
+    assert sha.prefix() == "SHA256"
+    assert sha.to_str() == "SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ"
+
+    // MD5 accepts uppercase hex and formats canonical lowercase
+    let md5_lo: Fingerprint = Fingerprint.parse("MD5:ae:6f:ba:1b:70:2c:ae:c7:5c:ab:6e:4d:5e:d4:c7:23")?
+    let md5_hi: Fingerprint = Fingerprint.parse("MD5:AE:6F:BA:1B:70:2C:AE:C7:5C:AB:6E:4D:5E:D4:C7:23")?
+    assert md5_lo.is_md5()
+    assert md5_lo == md5_hi
+    assert md5_lo.ct_eq(md5_hi)
+    assert md5_hi.to_str() == "MD5:ae:6f:ba:1b:70:2c:ae:c7:5c:ab:6e:4d:5e:d4:c7:23"
+    assert sha != md5_lo
+
+    // SHA-512 roundtrip
+    let pk: PublicKey = PublicKey.from_openssh(FIX_ED25519_PUB)?
+    let fp512: Fingerprint = pk.fingerprint_sha512()?
+    assert fp512.is_sha512()
+    assert Fingerprint.parse(fp512.to_str())? == fp512
+
+    // Invalid fingerprints rejected
+    assert (try Fingerprint.parse("SHA1:abcd")) is .Err(.InvalidFingerprint)
+    assert (try Fingerprint.parse("SHA256:short")) is .Err(.InvalidFingerprint)
+    assert (try Fingerprint.parse("SHA256:UCUiLr7Pjs9wFFJMDByLgc3NrtdU344OgUM45wZPcIQ=")) is .Err(.InvalidFingerprint)
+    assert (try Fingerprint.parse("MD5:ae-6f-ba-1b-70-2c-ae-c7-5c-ab-6e-4d-5e-d4-c7-23")) is .Err(.InvalidFingerprint)
+    assert (try Fingerprint.parse("MD5:zz:6f:ba:1b:70:2c:ae:c7:5c:ab:6e:4d:5e:d4:c7:23")) is .Err(.InvalidFingerprint)
+}
