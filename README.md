@@ -1,7 +1,7 @@
 # ssh_key
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ssh-key@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ssh-key@v0.1.0 --name ssh_key` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure Blood `v0.0.26` library for **OpenSSH public keys, private keys, certificates (`PROTOCOL.certkeys`), SHA-256 / MD5 / SHA-512 fingerprints, `authorized_keys`, `known_hosts` (with real HMAC-SHA1 `|1|...` host verification), and RFC 4251 binary wire encoding**, inspired by [`RustCrypto/SSH`](https://github.com/RustCrypto/SSH).
@@ -142,6 +142,27 @@ r.finish()?
 - **Signature verification & signing:** Real RFC 8032 Ed25519 signature verification (`Certificate.verify_ed25519`) and signing (`Certificate.sign_ed25519`) are included; RSA, ECDSA (P-256/384/521), and DSA cryptographic verification/signing are structurally validated (signature framing, mpint bounds) but not cryptographically verified in `v0.1.0`.
 - **Additional formats:** PuTTY `.ppk`, `SSHSIG` (`-----BEGIN SSH SIGNATURE-----`), and draft post-quantum ML-DSA keys are not included in `v0.1.0`.
 - **Filesystem helpers:** By design (`caps: []`), `ssh_key` performs no filesystem I/O; pass file contents read by your application into `from_openssh`, `parse_authorized_keys`, or `parse_known_hosts`.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against upstream Rust crate using identical fixtures, identical FNV-1a 64-bit output checksums (`16991697816379702611`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 56-ssh-key Benchmark Workload (OpenSSH `authorized_keys` Parse, SHA-256 Fingerprint & Re-Serialize)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.039 ms/call | 0.069 ms/call | **Blood 1.78× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1660 KiB | 1928 KiB | -14% |
+| **Native ELF binary** (stripped release) | 207.0 KiB | 382.9 KiB | -46% |
+| **Release build time** (cold) | 1.8s | 6.5s | 3.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.092 ms/call | 0.108 ms/call | **Blood 1.18× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 53.5 KiB / **20.7 KiB** | 117.8 KiB / 42.2 KiB | -51% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 44.4 KiB / **19.8 KiB** | 97.2 KiB / 40.2 KiB | -51% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=32 executed=32 passed=32 failed=0 skipped=0 refused=0` (0.98s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.78× faster natively** (`0.039 ms` vs `0.069 ms`) and **Blood is 1.18× faster in WASM32** (-51% `Oz` gz), with `0 unsafe`, `caps: []`, -46% native ELF, and -14% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## Credits & License
 
