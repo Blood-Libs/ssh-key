@@ -1,0 +1,30 @@
+# ssh-key (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) OpenSSH public/private keys, certificates, authorized_keys, known_hosts, PEM armor, and SHA-256/MD5 fingerprints
+
+- Version: v0.1.0
+- Package name: ssh_key
+- Install: `blood pkg add github:Blood-Libs/ssh-key@v0.1.0 --name ssh_key`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Cryptography & Auth
+- Repository: https://github.com/Blood-Libs/ssh-key
+- Docs: https://blood-libs.github.io/ssh-key/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.039 ms vs Rust 0.069 ms (1.78x Rust/Blood)
+- WASM32: Blood 0.092 ms vs Rust 0.108 ms
+- Native ELF: Blood 207.0 KiB vs Rust 382.9 KiB (-46%)
+- Peak RSS: Blood 1660 KiB vs Rust 1928 KiB (-14%)
+
+## Modules (9 source files, 5701 LOC, 17 pub fn)
+- `algorithm.blood` (554 LOC, 0 pub fn, 9 pub types)
+- `authorized_keys.blood` (360 LOC, 2 pub fn, 2 pub types)
+- `certificate.blood` (650 LOC, 1 pub fn, 4 pub types)
+- `encoding.blood` (718 LOC, 1 pub fn, 5 pub types)
+- `error.blood` (107 LOC, 0 pub fn, 1 pub types)
+- `fingerprint.blood` (289 LOC, 6 pub fn, 2 pub types)
+- `known_hosts.blood` (434 LOC, 3 pub fn, 4 pub types)
+- `private.blood` (739 LOC, 2 pub fn, 13 pub types)
+- `public.blood` (583 LOC, 2 pub fn, 11 pub types)
